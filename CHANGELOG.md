@@ -13,6 +13,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Heavy items** — Receipt OCR, voice commands, geofencing, AGP 9 / SDK 37 (separate projects).
 - **CI INDEX drift job** — `regen-code-index` in `.github/workflows/ci.yml` needs a `workflow`-scoped PAT to push; until then run `bash scripts/gen-code-index.sh` locally (see `todo/CI-INDEX-NOTE.md`).
 
+## [1.16.40] - 2026-11-28 (Bring! write acknowledgements, draft)
+
+### Correct Bring! add results and notifications (Issue #48)
+
+- Require a confirmed 2xx response from the common Bring! request helper;
+  accept empty 204 writes, reject redirects, transport errors and non-2xx.
+- Do not write a batch or depletion item against an unverified remote list.
+  Record failed updates as well as failed additions; partial success retains
+  confirmed counts and returns success=false with the unconfirmed names.
+- Notify only for newly confirmed additions, not updates, skips or failed
+  writes. Direct and queued HA delivery preserve the same semantics.
+- Guard user-facing add acknowledgements and refresh confirmed partial results.
+  Existing localized error keys reused. Offline unconfirmed batch stays for review.
+- Mocked HTTP tests include mixed batch, duplicate input, update-only, 204,
+  non-2xx, failed list read, redirect and lost response after remote commit.
+- Existing maintenance/removal acknowledgement gaps and same-item parallel
+  internal-list race remain separate review items. No live Bring! credentials.
+
+**Draft stacked on v1.16.39 (#47). No production change.**
+
 ## [1.16.39] - 2026-11-27 (Home Assistant webhook outbox, draft)
 
 ### Optional deferred HA webhook delivery (Issue #45)

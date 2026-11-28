@@ -252,11 +252,27 @@ Requires `BRING_EMAIL` and `BRING_PASSWORD` in `.env`.
 Get the current Bring! shopping list.
 
 ### `bring_add` — POST
-Add items to the Bring! list.
+Add items to the Bring! list. The same acknowledgement rules apply to
+`shopping_add` in Bring! mode.
 
 ```json
-{ "items": ["Milk", "Bread"] }
+{ "items": [{ "name": "Milk", "specification": "1 L" }, { "name": "Bread" }] }
 ```
+
+Only confirmed HTTP 2xx writes count as added/updated. HTTP 204 without
+a response body is valid. An unreadable remote list stops the operation before
+any writes. A mixed batch can return e.g.:
+
+```json
+{ "success": false, "added": 1, "updated": 0, "skipped": 0, "errors": ["Bread"],
+  "error": "Some Bring! changes could not be confirmed", "error_key": "error.bring_add" }
+```
+
+Confirmed items are not rolled back; only confirmed new items emit
+`shopping_add` notifications. Re-read the list before manually retrying:
+a lost response may have occurred after Bring! committed the change.
+No automatic full-batch retry is performed by this endpoint. Offline replay
+retains an unconfirmed operation for review rather than acknowledging it.
 
 ### `bring_remove` — POST
 Remove an item from the Bring! list.
