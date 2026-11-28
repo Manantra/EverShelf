@@ -14755,7 +14755,7 @@ function bringQuickSyncProduct(PDO $db, int $productId): void {
         $bringName = italianToBring($genericName);
 
         $listData = bringRequest('GET', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}");
-        if (!$listData || !isset($listData['purchase'])) return;
+        if (!$listData || bringValidatePurchase($listData) === null) return;
 
         $onBring = false;
         foreach ($listData['purchase'] as $item) {
@@ -14771,7 +14771,8 @@ function bringQuickSyncProduct(PDO $db, int $productId): void {
             foreach ($listData['purchase'] as $bi) {
                 $onBringMap[strtolower($bi['name'] ?? '')] = true;
             }
-            bringUpsertSmartItem($db, $si, $listUUID, $listData, $onBringMap);
+            $result = bringUpsertSmartItem($db, $si, $listUUID, $listData, $onBringMap);
+            if ($result['error']) EverLog::warn('bringQuickSync: unconfirmed smart update');
             return;
         }
 
@@ -14779,16 +14780,17 @@ function bringQuickSyncProduct(PDO $db, int $productId): void {
             $spec = $genericName !== $prod['name']
                 ? $prod['name'] . ($prod['brand'] ? ' · ' . $prod['brand'] : '') . ' · 🛒 Esaurito'
                 : ($prod['brand'] ? $prod['brand'] . ' · ' : '') . '🛒 Esaurito';
-            bringRequest('PUT', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}",
-                http_build_query(['uuid' => $listUUID, 'purchase' => $bringName, 'specification' => $spec]));
-            EverLog::info('bringQuickSync: added to Bring!', ['product_id' => $productId, 'name' => $bringName]);
+            $confirmed = bringRequest('PUT', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}",
+                http_build_query(['uuid' => $listUUID, 'purchase' => $bringName, 'specification' => $spec])) !== null;
+            if ($confirmed) EverLog::info('bringQuickSync: added to Bring!', ['product_id' => $productId, 'name' => $bringName]);
+            else EverLog::warn('bringQuickSync: unconfirmed purchase', ['product_id' => $productId]);
         } elseif ($totalQty > 0 && $onBring
             && !familyHasRecentlyDepletedSiblings($db, $productId, $genericName)) {
             $eval = shoppingEvaluateFamilyRestock($db, $productId);
             if (!empty($eval['covered'])) {
-                bringRequest('PUT', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}",
-                    http_build_query(['uuid' => $listUUID, 'remove' => $bringName]));
-                EverLog::info('bringQuickSync: removed from Bring!', ['product_id' => $productId, 'name' => $bringName]);
+                $confirmed = bringRemoveConfirmed($listUUID, $bringName);
+                if ($confirmed) EverLog::info('bringQuickSync: removed from Bring!', ['product_id' => $productId, 'name' => $bringName]);
+                else EverLog::warn('bringQuickSync: unconfirmed remove', ['product_id' => $productId]);
             } else {
                 shoppingUpdateRemainingNeedOnList($db, $eval);
                 EverLog::info('bringQuickSync: kept on Bring with remaining need', [
@@ -15830,30 +15832,9 @@ function bringPruneBlocklist(PDO $db): array {
 
 /** PUT remove on Bring! list — returns true only on HTTP 2xx (Bring returns 204). */
 function bringPutRemove(string $listUUID, string $rawRemoveName): bool {
-    $auth = bringAuth();
-    if (!$auth || $listUUID === '' || $rawRemoveName === '') {
-        return false;
-    }
-    $url = "https://api.getbring.com/rest/v2/bringlists/{$listUUID}";
-    $body = http_build_query(['uuid' => $listUUID, 'remove' => $rawRemoveName]);
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_TIMEOUT => 8,
-        CURLOPT_CONNECTTIMEOUT => 3,
-        CURLOPT_CUSTOMREQUEST => 'PUT',
-        CURLOPT_POSTFIELDS => $body,
-        CURLOPT_HTTPHEADER => [
-            'Authorization: Bearer ' . $auth['access_token'],
-            'X-BRING-API-KEY: cof4Nc6D8sOprah0hUXrFl',
-            'X-BRING-CLIENT: webApp',
-            'Content-Type: application/x-www-form-urlencoded',
-        ],
-    ]);
-    curl_exec($ch);
-    $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-    return $code >= 200 && $code < 300;
+    if ($listUUID === '' || $rawRemoveName === '') return false;
+    return bringRequest('PUT', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}",
+        http_build_query(['uuid' => $listUUID, 'remove' => $rawRemoveName])) !== null;
 }
 
 /** Tokenizer shared by Bring list matching (purchase removal). */
@@ -16225,7 +16206,7 @@ function shoppingUpdateRemainingNeedOnList(PDO $db, array $eval): void {
             if ($newBit !== '') {
                 $spec = $spec !== '' ? ($spec . ' · ' . $newBit) : $newBit;
             }
-            bringRequest(
+            $confirmed = bringRequest(
                 'PUT',
                 "https://api.getbring.com/rest/v2/bringlists/{$listUUID}",
                 http_build_query([
@@ -16233,7 +16214,8 @@ function shoppingUpdateRemainingNeedOnList(PDO $db, array $eval): void {
                     'purchase' => $rawName,
                     'specification' => dedupeBringSpec($spec),
                 ])
-            );
+            ) !== null;
+            if (!$confirmed) EverLog::warn('Bring! remaining need update unconfirmed');
             break;
         }
         return;
@@ -16482,11 +16464,11 @@ function bringRemoveProductFromList(PDO $db, int $productId): array {
     $prodName    = (string)($prod['name'] ?? '');
     $displayName = trim((string)($prod['shopping_name'] ?? '')) ?: computeShoppingName($prodName);
     $bringKey    = italianToBring($displayName);
-    $listData = bringRequest('GET', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}");
-    if (!$listData || empty($listData['purchase'])) {
+    $purchase = bringVerifiedPurchase($listUUID);
+    if ($purchase === null) {
         return $out;
     }
-    foreach ($listData['purchase'] as $item) {
+    foreach ($purchase as $item) {
         $rawName = (string)($item['name'] ?? '');
         if ($rawName === '') {
             continue;
@@ -16494,12 +16476,12 @@ function bringRemoveProductFromList(PDO $db, int $productId): array {
         if (!bringListItemMatchesProduct($rawName, $displayName, $prodName, $bringKey)) {
             continue;
         }
-        if (bringPutRemove($listUUID, $rawName)) {
+        if (bringRemoveConfirmed($listUUID, $rawName)) {
             $out['removed'] = true;
             $out['removed_names'][] = bringToItalian($rawName);
             $out['removed_names'][] = $rawName;
-            break;
         }
+        break; // never try a different row after an unconfirmed removal
     }
     $out['removed_names'] = array_values(array_unique(array_filter($out['removed_names'])));
     if ($out['removed']) {
@@ -16511,46 +16493,30 @@ function bringRemoveProductFromList(PDO $db, int $productId): array {
 /** Remove by display name when product_id is unknown (shopping_remove API). */
 function bringRemoveByNames(PDO $db, string $name, string $rawName = ''): bool {
     $auth = bringAuth();
-    if (!$auth) {
-        return false;
-    }
     $listUUID = $auth['bringListUUID'] ?? '';
-    if ($listUUID === '' || trim($name) === '') {
-        return false;
+    if ($listUUID === '' || trim($name) === '') return false;
+    $rows = bringVerifiedPurchase($listUUID);
+    if ($rows === null) return false;
+    $target = null;
+    if ($rawName !== '') {
+        $target = bringFindExactPurchase($rows, $rawName);
+        if ($target === null) return false;
     }
-    $displayName = trim($name);
-    $bringKey = italianToBring($displayName);
-    $candidates = array_values(array_unique(array_filter([
-        $rawName,
-        $bringKey,
-        $displayName,
-    ])));
-    foreach ($candidates as $removeName) {
-        if ($removeName !== '' && bringPutRemove($listUUID, $removeName)) {
-            bringMarkPurchased($db, array_filter([$name, $rawName, $removeName]));
-            @unlink(__DIR__ . '/../data/smart_shopping_cache.json');
-            return true;
-        }
+    foreach ($target === null ? array_unique(array_filter([italianToBring($name), $name])) : [] as $candidate) {
+        $target = bringFindExactPurchase($rows, $candidate);
+        if ($target !== null) break;
     }
-    $listData = bringRequest('GET', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}");
-    if (!$listData || empty($listData['purchase'])) {
-        return false;
+    // No speculative PUTs against alternative keys; ambiguous generic matches
+    // are not safe to remove. An absent item is not an acknowledged removal.
+    if ($target === null) {
+        $matches = array_values(array_filter($rows, fn($row) =>
+            bringListItemMatchesProduct($row['name'], $name, $name, italianToBring($name))));
+        if (count($matches) !== 1) return false;
+        $target = $matches[0];
     }
-    foreach ($listData['purchase'] as $item) {
-        $raw = (string)($item['name'] ?? '');
-        if ($raw === '') {
-            continue;
-        }
-        if (!bringListItemMatchesProduct($raw, $displayName, $displayName, $bringKey)) {
-            continue;
-        }
-        if (bringPutRemove($listUUID, $raw)) {
-            bringMarkPurchased($db, array_filter([$name, $rawName, $raw, bringToItalian($raw)]));
-            @unlink(__DIR__ . '/../data/smart_shopping_cache.json');
-            return true;
-        }
-    }
-    return false;
+    if (!bringRemoveConfirmed($listUUID, $target['name'])) return false;
+    @unlink(__DIR__ . '/../data/smart_shopping_cache.json');
+    return true;
 }
 
 function bringMarkPurchasedForProduct(PDO $db, int $productId): void {
@@ -16895,12 +16861,20 @@ function loadSmartShoppingCacheItems(): array {
  * Mutates $bringData / $onBring when provided (batch cron path).
  */
 function bringUpsertSmartItem(PDO $db, array $si, string $listUUID, array &$bringData, array &$onBring): array {
-    $out = ['added' => false, 'updated' => false, 'skipped' => false];
+    $out = ['added' => false, 'updated' => false, 'skipped' => false, 'error' => false];
 
     $genericName = $si['shopping_name'] ?: $si['name'];
     if (bringSmartItemSkipBringSync($db, $si)) {
-        bringRemoveByNames($db, $genericName, italianToBring($genericName));
-        $out['skipped'] = true;
+        $existing = bringGenericAlreadyOnList($bringData['purchase'] ?? [], $genericName, $db);
+        if ($existing !== null) {
+            $out['error'] = !bringRemoveByNames($db, $genericName, $existing['name']);
+            if (!$out['error']) {
+                $bringData['purchase'] = array_values(array_filter($bringData['purchase'],
+                    fn($row) => strcasecmp($row['name'], $existing['name']) !== 0));
+                unset($onBring[strtolower($existing['name'])]);
+            }
+        }
+        $out['skipped'] = !$out['error'];
         return $out;
     }
     $target      = bringResolveListTarget($db, $genericName, $bringData['purchase'] ?? []);
@@ -16953,7 +16927,11 @@ function bringUpsertSmartItem(PDO $db, array $si, string $listUUID, array &$brin
             $body = http_build_query(['uuid' => $listUUID, 'purchase' => $bringName, 'specification' => $newSpec]);
             if (bringRequest('PUT', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}", $body) !== null) {
                 $out['updated'] = true;
-            }
+                foreach ($bringData['purchase'] as &$row) {
+                    if (strcasecmp($row['name'], $bringName) === 0) $row['specification'] = $newSpec;
+                }
+                unset($row);
+            } else $out['error'] = true;
         } else {
             $out['skipped'] = true;
         }
@@ -16965,7 +16943,7 @@ function bringUpsertSmartItem(PDO $db, array $si, string $listUUID, array &$brin
         $out['added'] = true;
         $onBring[$bringKey] = true;
         $bringData['purchase'][] = ['name' => $bringName, 'specification' => $spec];
-    }
+    } else $out['error'] = true;
     return $out;
 }
 
@@ -17001,14 +16979,15 @@ function bringSyncProductFromCache(PDO $db, int $productId): void {
     }
 
     $bringData = bringRequest('GET', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}");
-    if (!$bringData || !isset($bringData['purchase'])) {
+    if (!$bringData || bringValidatePurchase($bringData) === null) {
         return;
     }
     $onBring = [];
     foreach ($bringData['purchase'] as $bi) {
         $onBring[strtolower($bi['name'] ?? '')] = true;
     }
-    bringUpsertSmartItem($db, $si, $listUUID, $bringData, $onBring);
+    $result = bringUpsertSmartItem($db, $si, $listUUID, $bringData, $onBring);
+    if ($result['error']) EverLog::warn('Bring! cached sync: unconfirmed update');
 }
 
 /** Internal shopping-list mirror of bringSyncProductFromCache. */
@@ -17132,11 +17111,11 @@ function bringDedupeGenerics(PDO $db): array {
     $listUUID = $auth['bringListUUID'];
     if (empty($listUUID)) return ['skipped' => 'no_list_uuid'];
 
-    $bringData = bringRequest('GET', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}");
-    if (!$bringData || !isset($bringData['purchase'])) return ['skipped' => 'bring_fetch_failed'];
+    $purchase = bringVerifiedPurchase($listUUID);
+    if ($purchase === null) return ['skipped' => 'bring_fetch_failed'];
 
     $byGeneric = [];
-    foreach ($bringData['purchase'] as $item) {
+    foreach ($purchase as $item) {
         $itName = bringToItalian($item['name'] ?? '');
         $genKey = resolveBringGenericKey($db, $itName);
         $byGeneric[$genKey][] = ['item' => $item, 'itName' => $itName];
@@ -17159,48 +17138,13 @@ function bringDedupeGenerics(PDO $db): array {
             return mb_strlen($aIt) <=> mb_strlen($bIt);
         });
 
-        $keep     = $group[0];
-        $keepSpec = dedupeBringSpec($keep['item']['specification'] ?? '');
-        $keepKey  = $keep['item']['name'] ?? '';
-
+        $keepKey = $group[0]['item']['name'];
         for ($i = 1; $i < count($group); $i++) {
-            $dup     = $group[$i];
-            $dupSpec = trim($dup['item']['specification'] ?? '');
-            $dupIt   = $dup['itName'];
-            $dupKey  = $dup['item']['name'] ?? '';
-
-            if ($dupSpec !== '' && mb_stripos($keepSpec, $dupIt) === false) {
-                $keepSpec = dedupeBringSpec($keepSpec !== '' ? $keepSpec . ' · ' . $dupSpec : $dupSpec);
-            } elseif ($dupIt !== '' && mb_stripos($keepSpec, $dupIt) === false
-                && mb_strtolower($dupIt) !== mb_strtolower($keep['itName'])) {
-                $keepSpec = dedupeBringSpec($keepSpec !== '' ? $keepSpec . ' · ' . $dupIt : $dupIt);
-            }
-
-            $body   = http_build_query(['uuid' => $listUUID, 'remove' => $dupKey]);
-            $result = bringRequest('PUT', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}", $body);
-            if ($result === null) {
-                $catalogKey = italianToBring($dupIt);
-                if ($catalogKey !== $dupKey) {
-                    $body   = http_build_query(['uuid' => $listUUID, 'remove' => $catalogKey]);
-                    $result = bringRequest('PUT', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}", $body);
-                }
-            }
-            if ($result !== null) $removed++;
-            else $errors++;
+            $result = bringMergeThenRemove($listUUID, $group[$i]['item']['name'], $keepKey, true);
+            if ($result['merged']) $merged++;
+            if ($result['removed']) $removed++;
+            if (!$result['ok']) $errors++;
             usleep(200_000);
-        }
-
-        if ($keepSpec !== ($keep['item']['specification'] ?? '')) {
-            $body = http_build_query([
-                'uuid'          => $listUUID,
-                'purchase'      => $keepKey,
-                'specification' => $keepSpec,
-            ]);
-            if (bringRequest('PUT', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}", $body) !== null) {
-                $merged++;
-            } else {
-                $errors++;
-            }
         }
     }
 
@@ -17222,7 +17166,7 @@ function bringSyncSpecs(PDO $db): array {
     if (empty($listUUID)) return ['skipped' => 'no_list_uuid'];
 
     $bringData = bringRequest('GET', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}");
-    if (!$bringData || !isset($bringData['purchase'])) return ['skipped' => 'bring_fetch_failed'];
+    if (!$bringData || bringValidatePurchase($bringData) === null) return ['skipped' => 'bring_fetch_failed'];
 
     $appMarkers = ['⚡', '🟠', '🛒'];
     $updated = 0;
@@ -17271,10 +17215,13 @@ function bringSyncSpecs(PDO $db): array {
     return ['updated' => $updated, 'errors' => $errors];
 }
 
-/**
- * Full Bring! sync: refresh smart cache, migrate names, dedupe, fix specs,
- * remove obsolete app-added items, add missing critical/high.
- */
+/** A deliberate no-cache skip is not a transport failure. */
+function bringMaintenanceFailed(array $result): bool {
+    return !empty($result['errors']) || in_array($result['skipped'] ?? null,
+        ['no_bring_auth', 'no_list_uuid', 'bring_fetch_failed'], true);
+}
+
+/** Full Bring! sync, stopping at the first unconfirmed stage. */
 function bringSyncFull(PDO $db, bool $refreshSmart = false): void {
     EverLog::info('bringSyncFull');
     $summary = ['success' => true];
@@ -17284,14 +17231,21 @@ function bringSyncFull(PDO $db, bool $refreshSmart = false): void {
         smartShopping($db);
         $json = ob_get_clean();
         $decoded = json_decode($json, true);
+        if (!$decoded || empty($decoded['success'])) {
+            echo json_encode(['success' => false, 'failed_stage' => 'smart_cache', 'error' => 'Smart cache refresh failed']);
+            return;
+        }
         if ($decoded && !empty($decoded['success'])) {
             $decoded['cached_at'] = date('c');
             $decoded['cached_ts'] = time();
-            file_put_contents(
+            if (file_put_contents(
                 __DIR__ . '/../data/smart_shopping_cache.json',
                 json_encode($decoded, JSON_UNESCAPED_UNICODE),
                 LOCK_EX
-            );
+            ) === false) {
+                echo json_encode(['success' => false, 'failed_stage' => 'smart_cache', 'error' => 'Smart cache write failed']);
+                return;
+            }
             $summary['smart_items'] = count($decoded['items'] ?? []);
         }
     }
@@ -17307,18 +17261,31 @@ function bringSyncFull(PDO $db, bool $refreshSmart = false): void {
         return;
     }
 
-    $bringData = bringRequest('GET', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}");
-    if (!$bringData || !isset($bringData['purchase'])) {
+    $purchase = bringVerifiedPurchase($listUUID);
+    if ($purchase === null) {
         echo json_encode(['success' => false, 'error' => 'Cannot fetch Bring! list']);
         return;
     }
 
-    $summary['migrate'] = bringMigrateNamesInternal($db, $bringData['purchase'], $listUUID);
-    $summary['dedupe']  = bringDedupeGenerics($db);
-    $summary['specs']   = bringSyncSpecs($db);
-    $summary['cleanup'] = bringCleanupObsolete($db);
-    $summary['auto_add'] = bringAutoAddCritical($db);
-    $summary['dedupe_final'] = bringDedupeGenerics($db);
+    $stages = [
+        'migrate' => fn() => bringMigrateNamesInternal($db, $purchase, $listUUID),
+        'dedupe' => fn() => bringDedupeGenerics($db),
+        'specs' => fn() => bringSyncSpecs($db),
+        'cleanup' => fn() => bringCleanupObsolete($db),
+        'auto_add' => fn() => bringAutoAddCritical($db),
+        'dedupe_final' => fn() => bringDedupeGenerics($db),
+    ];
+    foreach ($stages as $stage => $run) {
+        $summary[$stage] = $run();
+        if (bringMaintenanceFailed($summary[$stage])) {
+            $summary['success'] = false;
+            $summary['failed_stage'] = $stage;
+            $summary['error'] = 'Bring! sync stopped after an unconfirmed stage';
+            $summary['error_key'] = 'error.generic';
+            echo json_encode($summary, JSON_UNESCAPED_UNICODE);
+            return;
+        }
+    }
 
     // Re-write cache if something invalidated it during sync (e.g. concurrent API writes)
     $cacheFile = __DIR__ . '/../data/smart_shopping_cache.json';
@@ -17330,8 +17297,14 @@ function bringSyncFull(PDO $db, bool $refreshSmart = false): void {
         if ($reDecoded && !empty($reDecoded['success'])) {
             $reDecoded['cached_at'] = date('c');
             $reDecoded['cached_ts'] = time();
-            file_put_contents($cacheFile, json_encode($reDecoded, JSON_UNESCAPED_UNICODE), LOCK_EX);
-            $summary['cache_restored'] = count($reDecoded['items'] ?? []);
+            if (file_put_contents($cacheFile, json_encode($reDecoded, JSON_UNESCAPED_UNICODE), LOCK_EX) !== false) {
+                $summary['cache_restored'] = count($reDecoded['items'] ?? []);
+            }
+        }
+        if (!isset($summary['cache_restored'])) {
+            $summary['success'] = false;
+            $summary['failed_stage'] = 'smart_cache_restore';
+            $summary['error'] = 'Smart cache refresh failed';
         }
     }
 
@@ -17358,8 +17331,8 @@ function bringCleanupObsolete(PDO $db): array {
     $listUUID = $auth['bringListUUID'];
     if (empty($listUUID)) return ['skipped' => 'no_list_uuid'];
 
-    $bringData = bringRequest('GET', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}");
-    if (!$bringData || !isset($bringData['purchase'])) return ['skipped' => 'bring_fetch_failed'];
+    $purchase = bringVerifiedPurchase($listUUID);
+    if ($purchase === null) return ['skipped' => 'bring_fetch_failed'];
 
     // Shared index + "still needed?" predicate (see api/lib/shopping_sync.php).
     $index       = evershelfSmartItemsIndex($smartItems);
@@ -17367,7 +17340,7 @@ function bringCleanupObsolete(PDO $db): array {
         => evershelfFamilyUsableStockQtyMemo($db, $generic, $unit, $pkgSize, $pkgUnit);
 
     $toRemove = [];
-    foreach ($bringData['purchase'] as $bringItem) {
+    foreach ($purchase as $bringItem) {
         $spec    = (string)($bringItem['specification'] ?? '');
         $rawName = (string)($bringItem['name'] ?? '');
         $name    = bringToItalian($rawName);
@@ -17386,21 +17359,8 @@ function bringCleanupObsolete(PDO $db): array {
     $removed = 0;
     $errors  = 0;
     foreach ($toRemove as $item) {
-        // Try with the catalog key (rawName as returned from Bring! list)
-        $body   = http_build_query(['uuid' => $listUUID, 'remove' => $item['rawName']]);
-        $result = bringRequest('PUT', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}", $body);
-
-        // Retry: if rawName is the Italian locale name, also try the German catalog key
-        if ($result === null) {
-            $catalogKey = italianToBring($item['name']);
-            if ($catalogKey !== $item['rawName']) {
-                $body   = http_build_query(['uuid' => $listUUID, 'remove' => $catalogKey]);
-                $result = bringRequest('PUT', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}", $body);
-            }
-        }
-
-        if ($result !== null) $removed++;
-        else { $errors++; }
+        if (bringRemoveConfirmed($listUUID, $item['rawName'])) $removed++;
+        else $errors++;
 
         // Small delay between removals to avoid hammering the Bring! API
         if (count($toRemove) > 3) usleep(300_000); // 300ms
@@ -17428,7 +17388,7 @@ function bringAutoAddCritical(PDO $db): array {
     if (empty($listUUID)) return ['skipped' => 'no_list_uuid'];
 
     $bringData = bringRequest('GET', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}");
-    if (!$bringData || !isset($bringData['purchase'])) return ['skipped' => 'bring_fetch_failed'];
+    if (!$bringData || bringValidatePurchase($bringData) === null) return ['skipped' => 'bring_fetch_failed'];
 
     $recentlyMapped = [];
     foreach ($bringData['recently'] ?? [] as $ri) {
@@ -17446,6 +17406,7 @@ function bringAutoAddCritical(PDO $db): array {
 
     $added = 0;
     $updated = 0;
+    $errors = 0;
     foreach ($smartItems as $si) {
         if (!smartItemShouldSyncToBring($si)) continue;
         // "Non lo compro" wins over the prediction, on the Bring! mirror too.
@@ -17458,9 +17419,10 @@ function bringAutoAddCritical(PDO $db): array {
         $result = bringUpsertSmartItem($db, $si, $listUUID, $bringData, $onBring);
         if (!empty($result['added'])) $added++;
         if (!empty($result['updated'])) $updated++;
+        if (!empty($result['error'])) $errors++;
     }
 
-    return ['added' => $added, 'updated' => $updated];
+    return ['added' => $added, 'updated' => $updated, 'errors' => $errors];
 }
 
 /**
@@ -17603,7 +17565,7 @@ function bringGetList(): void {
     }
     
     $data = bringRequest('GET', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}");
-    if (!$data) {
+    if (bringValidatePurchase($data) === null) {
         echo json_encode(['success' => false, 'error' => 'Error fetching the list']);
         return;
     }
@@ -17677,8 +17639,9 @@ function bringGetList(): void {
         // Use a global PDO instance if available, otherwise open a new connection
         global $db;
         if ($db instanceof PDO) {
-            bringMigrateNamesInternal($db, $data['purchase'] ?? [], $listUUID);
-            bringDedupeGenerics($db);
+            $migration = bringMigrateNamesInternal($db, $data['purchase'] ?? [], $listUUID);
+            if ($migration['errors'] === 0) bringDedupeGenerics($db);
+            else EverLog::warn('Bring! background migration incomplete; dedupe skipped');
         }
     }
 }
@@ -18014,6 +17977,11 @@ function bringRemoveItem(): void {
     $asPurchased = shoppingInputAsPurchased($input);
     $db = getDB();
     $ok = bringRemoveByNames($db, $name, $rawName);
+    if (!$ok) {
+        echo json_encode(['success' => false, 'removed' => false, 'purchased' => false,
+            'error' => 'Bring! removal could not be confirmed', 'error_key' => 'error.generic']);
+        return;
+    }
     // Block re-add: Comprato → until finished again; plain remove → rest of month only.
     if ($asPurchased) {
         bringMarkPurchased($db, shoppingExpandRemovedNames($db, $name, $rawName !== '' ? $rawName : $name), true);
@@ -18044,14 +18012,14 @@ function bringCleanSpecs(): void {
         return;
     }
 
-    $data = bringRequest('GET', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}");
-    if (!$data || !isset($data['purchase'])) {
+    $purchase = bringVerifiedPurchase($listUUID);
+    if ($purchase === null) {
         echo json_encode(['success' => false, 'error' => 'Error fetching the list']);
         return;
     }
 
-    $cleaned = 0;
-    foreach ($data['purchase'] as $item) {
+    $cleaned = $errors = 0;
+    foreach ($purchase as $item) {
         $spec = $item['specification'] ?? '';
         if ($spec !== '') {
             $body = http_build_query([
@@ -18059,91 +18027,121 @@ function bringCleanSpecs(): void {
                 'purchase' => $item['name'],
                 'specification' => '',
             ]);
-            bringRequest('PUT', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}", $body);
-            $cleaned++;
+            if (bringRequest('PUT', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}", $body) !== null) $cleaned++;
+            else $errors++;
         }
     }
 
-    echo json_encode(['success' => true, 'cleaned' => $cleaned]);
+    echo json_encode(['success' => $errors === 0, 'cleaned' => $cleaned, 'errors' => $errors]
+        + ($errors ? ['error' => 'Some Bring! specifications could not be cleared', 'error_key' => 'error.generic'] : []));
 }
 
-/**
- * Core migration logic: iterate $purchaseItems and replace specific product
- * names with generic shopping_name in the Bring! list identified by $listUUID.
- * Returns ['migrated'=>int, 'skipped'=>int, 'errors'=>int].
+/** Read a verified purchase snapshot; reject unexpected or ambiguous rows. */
+function bringVerifiedPurchase(string $listUUID): ?array {
+    $data = bringRequest('GET', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}");
+    return bringValidatePurchase($data);
+}
+
+function bringValidatePurchase(?array $data): ?array {
+    if (!is_array($data['purchase'] ?? null) || array_values($data['purchase']) !== $data['purchase']) return null;
+    $seen = [];
+    foreach ($data['purchase'] as $row) {
+        if (!is_array($row) || !is_string($row['name'] ?? null) || trim($row['name']) === ''
+            || !is_string($row['specification'] ?? '')) return null;
+        $key = mb_strtolower($row['name']);
+        if (isset($seen[$key])) return null;
+        $seen[$key] = true;
+    }
+    return $data['purchase'];
+}
+
+function bringFindExactPurchase(array $rows, string $name): ?array {
+    foreach ($rows as $row) {
+        if (mb_strtolower($row['name']) === mb_strtolower($name)) return $row;
+    }
+    return null;
+}
+
+/** An acknowledgement and a readback are required for destructive operations. */
+function bringRemoveConfirmed(string $listUUID, string $rawName): bool {
+    if (!bringPutRemove($listUUID, $rawName)) return false;
+    $after = bringVerifiedPurchase($listUUID);
+    return $after !== null && bringFindExactPurchase($after, $rawName) === null;
+}
+
+/** Preserve both specs, confirm replacement via GET, then remove the original.
+ * Remote edits can still race between requests: Bring offers no atomic rename.
  */
+function bringMergeThenRemove(string $listUUID, string $source, string $target, bool $requireExistingTarget = false): array {
+    $out = ['ok' => false, 'removed' => false, 'merged' => false];
+    if ($source === '' || $target === '' || mb_strtolower($source) === mb_strtolower($target)) return $out;
+    $rows = bringVerifiedPurchase($listUUID);
+    if ($rows === null) return $out;
+    $old = bringFindExactPurchase($rows, $source);
+    if ($old === null) {
+        $out['ok'] = true; // Already absent; do not create a stale replacement.
+        return $out;
+    }
+    $keep = bringFindExactPurchase($rows, $target);
+    if ($requireExistingTarget && $keep === null) return $out;
+    $oldSpec = (string)($old['specification'] ?? '');
+    $keepSpec = (string)($keep['specification'] ?? '');
+    $merged = dedupeBringSpec($keepSpec . ' · ' . $oldSpec);
+    $target = $keep['name'] ?? $target;
+    $url = "https://api.getbring.com/rest/v2/bringlists/{$listUUID}";
+    $needsWrite = $keep === null || $merged !== $keepSpec;
+    if ($needsWrite) {
+        if (bringRequest('PUT', $url, http_build_query([
+            'uuid' => $listUUID, 'purchase' => $target, 'specification' => $merged,
+        ])) === null) return $out;
+    }
+    // Re-read even if replacement was already present. Do not delete a source
+    // whose specification changed or a replacement that was not really saved.
+    $verified = bringVerifiedPurchase($listUUID);
+    if ($verified === null) return $out;
+    $currentSource = bringFindExactPurchase($verified, $old['name']);
+    $currentTarget = bringFindExactPurchase($verified, $target);
+    if ($currentSource === null || $currentTarget === null
+        || strcasecmp($currentSource['name'], $currentTarget['name']) === 0
+        || (string)($currentSource['specification'] ?? '') !== $oldSpec
+        || (string)($currentTarget['specification'] ?? '') !== $merged) return $out;
+    $out['merged'] = $needsWrite;
+    if (!bringPutRemove($listUUID, $old['name'])) return $out;
+    $after = bringVerifiedPurchase($listUUID);
+    if ($after === null || bringFindExactPurchase($after, $old['name']) !== null) return $out;
+    $remaining = bringFindExactPurchase($after, $target);
+    if ($remaining === null || (string)($remaining['specification'] ?? '') !== $merged) return $out;
+    $out['removed'] = $out['ok'] = true;
+    return $out;
+}
+
+/** Migrate specific product names to confirmed canonical replacements. */
 function bringMigrateNamesInternal(PDO $db, array $purchaseItems, string $listUUID): array {
-    // Build lookup: product name (lowercase) → [shopping_name, brand]
-    $products = $db->query("SELECT name, brand, shopping_name FROM products WHERE shopping_name IS NOT NULL AND shopping_name != ''")->fetchAll();
     $lookup = [];
-    foreach ($products as $p) {
-        EverLog::debug('bringMigrateNamesInternal');
-        $lookup[mb_strtolower($p['name'])] = ['shopping_name' => $p['shopping_name'], 'brand' => $p['brand'] ?? ''];
+    foreach ($db->query("SELECT name, shopping_name FROM products WHERE shopping_name IS NOT NULL AND shopping_name != ''") as $p) {
+        $lookup[mb_strtolower($p['name'])] = $p['shopping_name'];
     }
-
-    $migrated = 0;
-    $skipped  = 0;
-    $errors   = 0;
-
+    $migrated = $skipped = $errors = 0;
     foreach ($purchaseItems as $item) {
-        $rawName = $item['name'] ?? '';
-        $itName  = bringToItalian($rawName);
-        $key     = mb_strtolower($itName);
-        $spec    = $item['specification'] ?? '';
-
-        if (!isset($lookup[$key])) { $skipped++; continue; }
-
-        $shoppingName = $lookup[$key]['shopping_name'];
-
-        // Resolve to the correct Bring! catalog key (German)
-        $bringKey = italianToBring($shoppingName);
-
-        // Already using the correct catalog key or the shopping name → nothing to do
-        if (mb_strtolower($rawName) === mb_strtolower($bringKey))     { $skipped++; continue; }
-        if (mb_strtolower($rawName) === mb_strtolower($shoppingName)) { $skipped++; continue; }
-        if (mb_strtolower($itName)  === mb_strtolower($shoppingName)) { $skipped++; continue; }
-
-        // Generic list: no product name or brand in spec (urgency synced separately by the app).
-        $newSpec = '';
-
-        // Check if the correct catalog key is already in the list
-        $alreadyAdded = false;
-        $existingItem = null;
-        foreach ($purchaseItems as $existing) {
-            if (strcasecmp($existing['name'] ?? '', $bringKey) === 0) {
-                $alreadyAdded = true;
-                $existingItem = $existing;
-                break;
-            }
+        $raw = (string)($item['name'] ?? '');
+        $it = bringToItalian($raw);
+        $shopping = $lookup[mb_strtolower($it)] ?? '';
+        $target = $shopping !== '' ? italianToBring($shopping) : '';
+        if ($raw === '' || $target === '' || strcasecmp($raw, $target) === 0
+            || strcasecmp($it, $shopping) === 0 || strcasecmp($raw, $shopping) === 0) {
+            $skipped++;
+            continue;
         }
-        // Also check generic group (e.g. "Pane" already present as "Brot")
-        if (!$alreadyAdded) {
-            $genExisting = bringGenericAlreadyOnList($purchaseItems, $shoppingName, $db);
-            if ($genExisting !== null) {
-                $alreadyAdded = true;
-                $existingItem = $genExisting;
-                $bringKey = $existingItem['name'] ?? $bringKey;
-            }
-        }
-
-        // Remove old item using the correct API (PUT with remove param)
-        bringRequest('PUT', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}",
-            http_build_query(['uuid' => $listUUID, 'remove' => $rawName]));
-
-        if (!$alreadyAdded) {
-            $addBody = http_build_query([
-                'uuid'          => $listUUID,
-                'purchase'      => $bringKey,
-                'specification' => $newSpec,
-            ]);
-            $result = bringRequest('PUT', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}", $addBody);
-            if ($result !== false) { $migrated++; } else { $errors++; }
+        // Never use a fuzzy generic match as proof of a distinct replacement.
+        // The original row itself (or a later-to-be-migrated row) could match.
+        $result = bringMergeThenRemove($listUUID, $raw, $target);
+        if ($result['ok']) {
+            if ($result['removed']) $migrated++;
+            else $skipped++;
         } else {
-            // Generic already on list — drop the duplicate specific entry only.
-            $migrated++;
+            $errors++;
         }
     }
-
     return ['migrated' => $migrated, 'skipped' => $skipped, 'errors' => $errors];
 }
 
@@ -18160,18 +18158,22 @@ function bringMigrateNames(PDO $db): void {
         echo json_encode(['success' => false, 'error' => 'List not found']);
         return;
     }
-    $data = bringRequest('GET', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}");
-    if (!$data || !isset($data['purchase'])) {
+    $purchase = bringVerifiedPurchase($listUUID);
+    if ($purchase === null) {
         echo json_encode(['success' => false, 'error' => 'Error fetching the list']);
         return;
     }
 
-    $result = bringMigrateNamesInternal($db, $data['purchase'], $listUUID);
+    $result = bringMigrateNamesInternal($db, $purchase, $listUUID);
 
-    // Reset throttle so next bring_list load re-checks
-    @unlink(__DIR__ . '/../data/bring_migrate_ts.json');
+    // Refreshing the UI after a partial failure must not immediately retry
+    // the failed migration through the background list-load hook.
+    if (@file_put_contents(__DIR__ . '/../data/bring_migrate_ts.json', json_encode(['ts' => time()]), LOCK_EX) === false) {
+        EverLog::warn('Bring! migration throttle could not be updated');
+    }
 
-    echo json_encode(array_merge(['success' => true], $result));
+    echo json_encode(['success' => $result['errors'] === 0] + $result
+        + ($result['errors'] ? ['error' => 'Some Bring! names could not be migrated', 'error_key' => 'error.generic'] : []));
 }
 
 function invalidateSmartShoppingCache(): void {

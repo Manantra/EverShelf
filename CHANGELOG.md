@@ -13,6 +13,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Heavy items** — Receipt OCR, voice commands, geofencing, AGP 9 / SDK 37 (separate projects).
 - **CI INDEX drift job** — `regen-code-index` in `.github/workflows/ci.yml` needs a `workflow`-scoped PAT to push; until then run `bash scripts/gen-code-index.sh` locally (see `todo/CI-INDEX-NOTE.md`).
 
+## [1.16.42] - 2026-11-29 (Bring! maintenance acknowledgement, draft)
+
+### Preserve shopping entries during Bring! maintenance (Issue #50)
+
+- Confirm exact removal by a successful response and list readback before
+  writing local purchase or seasonal-dismiss markers. Do not attempt a
+  different key after an unconfirmed removal.
+- Name migration and generic dedupe preserve source specifications and
+  merge into a distinct replacement first; verify both rows and the merged
+  specification before deleting the original. Never match the source to itself.
+  A lost response, failed readback or failed remove can leave both rows for review.
+- Dedupe no longer deletes before updating the retained specification.
+  Clean-spec counts and quick/smart sync logs reflect confirmed HTTP responses.
+- Full sync and cron stop their Bring! maintenance stages on failed results.
+  Other cron duties continue. Partial migration UI displays error and counts,
+  refreshes the list, and observes the background migration throttle.
+- Isolated mock HTTP/CLI tests cover rejected and lost acknowledgements,
+  no-op 2xx, changed source, verification failures, partial results and cron.
+- Bring! is a remote service: read/write/readback is not an atomic rename
+  or protection against all simultaneous edits by other clients. No live
+  Bring! account, no device acceptance, no production change.
+
+**Draft stacked on v1.16.41 (#52).**
+
 ## [1.16.41] - 2026-11-29 (Concurrent internal shopping batches, draft)
 
 ### Atomic internal shopping additions (Issue #49)

@@ -1403,7 +1403,7 @@ async function discoverScaleGateway() {
 }
 
 // ===== i18n TRANSLATION SYSTEM =====
-const _I18N_VERSION = '20261129a'; // bump when translations change
+const _I18N_VERSION = '20261129b'; // bump when translations change
 let _i18nStrings = null;   // current language translations (flat)
 let _i18nFallback = null;  // English fallback (flat) — never Italian for other locales
 let _i18nLoadedVersion = null;
@@ -19651,7 +19651,12 @@ async function migrateBringNames(btn) {
                 showToast(t('shopping.names_already_updated'), 'info');
             }
         } else {
-            if (statusEl) statusEl.textContent = '❌ ' + (data.error || t('error.unknown'));
+            const counts = typeof data.migrated === 'number'
+                ? ' · ' + t('shopping.migration_done', { migrated: data.migrated, skipped: data.skipped })
+                    + (data.errors ? t('shopping.migration_error_suffix', { n: data.errors }) : '') : '';
+            if (statusEl) statusEl.textContent = '❌ ' + (data.error || t('error.unknown')) + counts;
+            showToast(data.error || t('error.unknown'), 'error');
+            if (typeof data.migrated === 'number') loadShoppingList();
         }
     } catch(e) {
         if (statusEl) statusEl.textContent = '❌ ' + t('scale.error_connect');

@@ -51,42 +51,22 @@ try {
     // Only when SHOPPING_MODE=bring. Internal list uses internalShoppingAutoAddCritical.
     try {
         if (isShoppingBringMode()) {
-        $cleanupResult = bringCleanupObsolete($db);
-        if (isset($cleanupResult['skipped'])) {
-            echo '[' . date('Y-m-d H:i:s') . '] Bring! cleanup skipped: ' . $cleanupResult['skipped'] . "\n";
-        } else {
-            echo '[' . date('Y-m-d H:i:s') . '] Bring! cleanup — removed: ' . ($cleanupResult['removed'] ?? 0)
-                . '/' . ($cleanupResult['candidates'] ?? 0) . ' candidates'
-                . ($cleanupResult['errors'] ? ', errors: ' . $cleanupResult['errors'] : '') . "\n";
-        }
-
-        $dedupeResult = bringDedupeGenerics($db);
-        if (isset($dedupeResult['skipped'])) {
-            echo '[' . date('Y-m-d H:i:s') . '] Bring! dedupe skipped: ' . $dedupeResult['skipped'] . "\n";
-        } else {
-            echo '[' . date('Y-m-d H:i:s') . '] Bring! dedupe — removed: ' . ($dedupeResult['removed'] ?? 0)
-                . ', merged specs: ' . ($dedupeResult['merged'] ?? 0) . "\n";
-        }
-
-        $specsResult = bringSyncSpecs($db);
-        if (isset($specsResult['skipped'])) {
-            echo '[' . date('Y-m-d H:i:s') . '] Bring! specs skipped: ' . $specsResult['skipped'] . "\n";
-        } else {
-            echo '[' . date('Y-m-d H:i:s') . '] Bring! specs — updated: ' . ($specsResult['updated'] ?? 0) . "\n";
-        }
-
-        $addResult = bringAutoAddCritical($db);
-        if (isset($addResult['skipped'])) {
-            echo '[' . date('Y-m-d H:i:s') . '] Bring! auto-add skipped: ' . $addResult['skipped'] . "\n";
-        } else {
-            echo '[' . date('Y-m-d H:i:s') . '] Bring! auto-add — added: ' . ($addResult['added'] ?? 0)
-                . ', updated specs: ' . ($addResult['updated'] ?? 0) . "\n";
-        }
-
-        $dedupeFinal = bringDedupeGenerics($db);
-        if (!isset($dedupeFinal['skipped']) && (($dedupeFinal['removed'] ?? 0) > 0)) {
-            echo '[' . date('Y-m-d H:i:s') . '] Bring! dedupe (final) — removed: ' . ($dedupeFinal['removed'] ?? 0) . "\n";
-        }
+            $stages = [
+                'cleanup' => fn() => bringCleanupObsolete($db),
+                'dedupe' => fn() => bringDedupeGenerics($db),
+                'specs' => fn() => bringSyncSpecs($db),
+                'auto_add' => fn() => bringAutoAddCritical($db),
+                'dedupe_final' => fn() => bringDedupeGenerics($db),
+            ];
+            foreach ($stages as $stage => $run) {
+                $result = $run();
+                echo '[' . date('Y-m-d H:i:s') . '] Bring! ' . $stage . ' — '
+                    . json_encode($result, JSON_UNESCAPED_UNICODE) . "\n";
+                if (bringMaintenanceFailed($result)) {
+                    EverLog::warn('Bring! cron maintenance stopped', ['stage' => $stage]);
+                    break; // Other non-Bring cron duties still run.
+                }
+            }
         } else {
             $internalCleanup = internalShoppingCleanupObsolete($db);
             if (isset($internalCleanup['skipped'])) {
