@@ -32,7 +32,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve the external `EVERSHELF_ENV_FILE` path for Docker cron jobs;
   the root-owned runtime handoff contains only the filename. Monitor worker
   heartbeat and queue backlog in Docker health and authenticated settings.
-  Concurrent household-write semantics and integration coverage remain release gates.
+- Verify direct/queued parity for shopping, expiry, digest, offline resolution
+  and mocked Bring! calls; test distinct concurrent writes. Pre-existing
+  Bring! acknowledgements (#48) and same-item race (#49) are separate issues.
+  Concurrent household writes during restore and productive integration acceptance
+  remain release gates.
 
 **Experimental draft stacked on v1.16.38 (#46). No production change.**
 
