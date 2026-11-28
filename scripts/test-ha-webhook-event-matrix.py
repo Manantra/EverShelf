@@ -15,6 +15,9 @@ sandbox,Server,PHP=fixture["sandbox"],fixture["Server"],fixture["PHP"]
 received=[]
 bring=[]
 purchases={}
+get_mode="normal"
+write_mode={}
+redirect_hits=[]
 class Handler(BaseHTTPRequestHandler):
     def reply(self,body,status=200):
         b=json.dumps(body).encode()
@@ -23,13 +26,34 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length",str(len(b)))
         self.end_headers();self.wfile.write(b)
     def do_GET(self):
+        if self.path=="/must-not-follow": redirect_hits.append(self.path)
         if self.path.startswith("/rest/v2/bringlists/"):
+            if get_mode=="503": self.reply({"error":"unavailable"},503);return
+            if get_mode=="invalid": self.reply({"unexpected":[]});return
+            if get_mode=="malformed":
+                self.send_response(200);self.send_header("Content-Length","1");self.end_headers();self.wfile.write(b"{");return
             self.reply({"purchase":[{"name":k,"specification":v} for k,v in purchases.items()]})
         else:self.reply({},404)
     def do_PUT(self):
+        if self.path=="/must-not-follow": redirect_hits.append(self.path)
         data=parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode(),keep_blank_values=True)
         name=data.get("purchase",[""])[0];spec=data.get("specification",[""])[0]
         bring.append((name,spec))
+        mode=write_mode.get(name.lower())
+        if mode in ("disconnect","commit-disconnect"):
+            if mode=="commit-disconnect": purchases[name]=spec
+            self.close_connection=True
+            return
+        if mode=="redirect":
+            self.send_response(302)
+            self.send_header("Location","/must-not-follow")
+            self.send_header("Content-Length","0")
+            self.end_headers();return
+        if mode=="204":
+            purchases[name]=spec
+            self.send_response(204);self.end_headers();return
+        if isinstance(mode,int):
+            self.reply({"error":"synthetic rejected write"},mode);return
         if name.lower()=="paprika":
             self.reply({"error":"synthetic rejected update"},503);return
         purchases[name]=spec;self.reply({})
@@ -42,10 +66,10 @@ r=ThreadingHTTPServer(("127.0.0.1",0),Handler)
 threading.Thread(target=r.serve_forever,daemon=True).start()
 url=f"http://127.0.0.1:{r.server_port}"
 
-def post(s,action,data):
+def post(s,action,data,*,success=True):
     req=Request(s.url+action,data=json.dumps(data).encode(),headers={"Content-Type":"application/json","X-API-Token":"qa-only-token","X-EverShelf-Request":"1"},method="POST")
     with urlopen(req,timeout=15) as response:result=json.load(response)
-    assert result.get("success"),(action,result)
+    assert result.get("success") is success,(action,result)
     return result
 def cli(q,name):
     result=subprocess.run([PHP,str(q/"api"/name)],cwd=q,capture_output=True,text=True,timeout=30)
@@ -80,6 +104,58 @@ def deplete(q,s,async_mode):
     print("PASS",async_mode,"depletion and replay emit a single shopping event",flush=True)
     return events
 
+def bring_failure_matrix(q,s,async_mode):
+    global get_mode
+    # Each failed write must report the original name, not emit a webhook,
+    # and preserve previously confirmed state.
+    for status in (400,401,403,429,500,503,"disconnect","redirect"):
+        name="Tomaten"
+        write_mode[name.lower()]=status
+        before=len(received);calls=len(bring)
+        result=post(s,"shopping_add",{"items":[{"name":name,"specification":"1"}]},success=False)
+        assert result["added"]==0 and result["errors"]==[name],(status,result)
+        assert len(bring)==calls+1 and name not in purchases,(status,bring)
+        assert drain(q,async_mode,before)==[],status
+        print("PASS",async_mode,"unconfirmed PUT",status,flush=True)
+    assert not redirect_hits,redirect_hits
+    # Lost acknowledgement after a remote commit is not proof of rejection.
+    write_mode["tomaten"]="commit-disconnect"
+    before=len(received);calls=len(bring)
+    result=post(s,"shopping_add",{"items":[{"name":"Tomaten","specification":"1"}]},success=False)
+    assert purchases["Tomaten"]=="1" and result["added"]==0 and result["errors"]==["Tomaten"],result
+    assert len(bring)==calls+1 and drain(q,async_mode,before)==[]
+    write_mode.clear()
+    # A deliberate subsequent user request re-reads the list and skips it.
+    result=post(s,"shopping_add",{"items":[{"name":"Tomaten","specification":"1"}]})
+    assert result["skipped"]==1 and len(bring)==calls+1 and drain(q,async_mode,before)==[]
+    print("PASS",async_mode,"lost acknowledgement after commit stays unconfirmed, no automatic retry",flush=True)
+    write_mode["linsen"]=503
+    before=len(received)
+    result=post(s,"shopping_add",{"items":[{"name":"Linsen","specification":"9","update_spec":True}]},success=False)
+    assert result["updated"]==0 and result["errors"]==["Linsen"] and purchases["Linsen"]=="2",result
+    assert drain(q,async_mode,before)==[]
+    write_mode.clear()
+    for mode in ("503","invalid","malformed"):
+        get_mode=mode
+        calls=len(bring);before=len(received)
+        result=post(s,"shopping_add",{"items":[{"name":"Karotten","specification":"1"}]},success=False)
+        assert result["added"]==0 and result["errors"]==["Karotten"] and len(bring)==calls,result
+        assert drain(q,async_mode,before)==[]
+        print("PASS",async_mode,"unverified GET stops mutation",mode,flush=True)
+    get_mode="normal"
+    write_mode["karotten"]="204"
+    before=len(received)
+    result=post(s,"shopping_add",{"items":[{"name":"Karotten","specification":"1"},
+        {"name":"Karotten","specification":"1"}]})
+    assert result["added"]==1 and result["skipped"]==1 and result["errors"]==[],result
+    assert [e["item"] for e in drain(q,async_mode,before)]==["Karotten"]
+    write_mode.clear()
+    before=len(received)
+    result=post(s,"shopping_add",{"items":[{"name":"Linsen","specification":"3","update_spec":True}]})
+    assert result["added"]==0 and result["updated"]==1 and purchases["Linsen"]=="3",result
+    assert drain(q,async_mode,before)==[]
+    print("PASS",async_mode,"204 empty-body success, duplicate input, update-only no Add webhook",flush=True)
+
 def scenario(p,async_mode,bring_mode=False):
     q=sandbox(p,{"HA_ENABLED":"true","HA_WEBHOOK_ASYNC":str(async_mode).lower(),"HA_URL":url,
         "HA_WEBHOOK_ID":"qa-only","HA_WEBHOOK_EVENTS":"expiry,weekly_digest,shopping_add,shopping_remove,shopping_trip_complete,stock_update",
@@ -101,16 +177,18 @@ def scenario(p,async_mode,bring_mode=False):
     try:
         if bring_mode:
             purchases.update({"Reis":"1","Linsen":"1"})
-            result=post(s,"shopping_add",{"items":[{"name":"Reis","specification":"1"},{"name":"Linsen","specification":"2","update_spec":True},{"name":"Bohnen","specification":"3"},{"name":"Paprika","specification":"4"}]})
+            result=post(s,"shopping_add",{"items":[{"name":"Reis","specification":"1"},{"name":"Linsen","specification":"2","update_spec":True},{"name":"Bohnen","specification":"3"},{"name":"Paprika","specification":"4"}]},success=False)
             events=drain(q,async_mode,0)
             assert purchases=={"Reis":"1","Linsen":"2","Bohnen":"3"},purchases
             assert any(e["event"]=="shopping_add" and e["item"]=="Bohnen" for e in events),events
-            # #48 tracks pre-existing incorrect acknowledgements. Compare transports
-            # rather than freezing the wrong counts/event semantics as a contract.
+            assert (result["added"],result["updated"],result["skipped"],result["errors"])==(1,1,1,["Paprika"]),result
+            assert [e["item"] for e in events]==["Bohnen"],events
             print("Bring",async_mode,"response",result,"remote list",purchases,"events",events,flush=True)
             depleted=deplete(q,s,async_mode)
             assert any("gurke" in key.lower() for key in purchases),purchases
-            return {"result":result,"purchases":dict(purchases),"events":events+depleted,"calls":list(bring)}
+            baseline={"result":result,"purchases":dict(purchases),"events":events+depleted,"calls":list(bring)}
+            bring_failure_matrix(q,s,async_mode)
+            return baseline
         # Real HTTP routes plus actual CLI scripts.
         a=post(s,"shopping_add",{"items":[{"name":"Reis","specification":"1"},{"name":"Linsen","specification":"2"}]})
         assert a["added"]==2
@@ -208,6 +286,6 @@ try:
         b1=scenario(p/"bring-direct",False,True)
         b2=scenario(p/"bring-queued",True,True)
         assert b1==b2,(b1,b2)
-        print("PASS direct/queued Bring transport parity (existing behavior, not correctness)",flush=True)
+        print("PASS direct/queued Bring transport parity and correct acknowledgement",flush=True)
         parallel_distinct(p/"parallel")
 finally:r.shutdown();r.server_close()

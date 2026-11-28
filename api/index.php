@@ -14338,17 +14338,36 @@ function bringRequest(string $method, string $url, ?string $body = null): ?array
             'header' => $headers,
             'timeout' => 10,
             'ignore_errors' => true,
+            // Do not follow redirects with the Bring authorization header.
+            'follow_location' => 0,
         ]
     ];
     if ($body !== null) {
         $opts['http']['content'] = $body;
     }
     
+    if (function_exists('http_clear_last_response_headers')) {
+        http_clear_last_response_headers();
+    }
     $response = @file_get_contents($url, false, stream_context_create($opts));
-    if ($response === false) return null;
-    
+    // PHP 8.5 deprecates the magic variable; retain compatibility with PHP 8.0–8.3.
+    $responseHeaders = function_exists('http_get_last_response_headers')
+        ? (http_get_last_response_headers() ?? []) : ($http_response_header ?? []);
+    $status = 0;
+    foreach ($responseHeaders as $line) {
+        if (preg_match('~^HTTP/\S+\s+(\d{3})(?:\s|$)~i', $line, $match)) {
+            $status = (int)$match[1];
+        }
+    }
+    if ($response === false || $status < 200 || $status >= 300) {
+        EverLog::warn('bringRequest: unconfirmed response', ['method' => $method, 'status' => $status]);
+        return null;
+    }
+
     $data = json_decode($response, true);
-    return $data ?? ['_raw' => $response];
+    // Reads require structured JSON. Writes may legitimately return 204/empty.
+    if (strtoupper($method) === 'GET') return is_array($data) ? $data : null;
+    return is_array($data) ? $data : ['_raw' => $response];
 }
 
 /**
@@ -17738,6 +17757,10 @@ function bringAddDepletedProduct(PDO $db, int $productId): array {
     $bringName = italianToBring($genericName);
 
     $listData = bringRequest('GET', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}");
+    if (!is_array($listData['purchase'] ?? null)) {
+        $out['reason'] = 'bring_list_unconfirmed';
+        return $out;
+    }
     $existingSpec = '';
     $alreadyOnList = false;
     if ($listData && isset($listData['purchase'])) {
@@ -17775,6 +17798,8 @@ function bringAddDepletedProduct(PDO $db, int $productId): array {
         if (bringRequest('PUT', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}", $body) !== null) {
             $out['updated'] = true;
             @unlink(__DIR__ . '/../data/smart_shopping_cache.json');
+        } else {
+            $out['reason'] = 'bring_write_unconfirmed';
         }
         return $out;
     }
@@ -17790,6 +17815,8 @@ function bringAddDepletedProduct(PDO $db, int $productId): array {
         EverLog::info('bringAddDepletedProduct: added', ['product_id' => $productId, 'bring' => $bringName]);
         @unlink(__DIR__ . '/../data/smart_shopping_cache.json');
         _fireHaWebhook('shopping_add', ['item' => $genericName, 'specification' => $spec]);
+    } else {
+        $out['reason'] = 'bring_write_unconfirmed';
     }
     return $out;
 }
@@ -17873,10 +17900,17 @@ function bringAddItems(PDO $db): void {
     $updated = 0;
     $skipped = 0;
     $errors = [];
+    $confirmedAdds = [];
     
     // Fetch current list to check for duplicates and existing specs
     $existingItems = [];  // strtolower(name) => specification
     $listData = bringRequest('GET', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}");
+    if (!is_array($listData['purchase'] ?? null)) {
+        echo json_encode(['success' => false, 'added' => 0, 'updated' => 0, 'skipped' => 0,
+            'errors' => array_values(array_filter(array_column($items, 'name'))),
+            'error' => 'Bring! list could not be verified', 'error_key' => 'error.bring_add']);
+        return;
+    }
     if ($listData && isset($listData['purchase'])) {
         foreach ($listData['purchase'] as $existingItem) {
             $existingItems[strtolower($existingItem['name'] ?? '')] = $existingItem['specification'] ?? '';
@@ -17906,7 +17940,9 @@ function bringAddItems(PDO $db): void {
                 $result = bringRequest('PUT', "https://api.getbring.com/rest/v2/bringlists/{$listUUID}", $body);
                 if ($result !== null) {
                     $updated++;
-                    $existingItems[$bringKey] = $spec;
+                    $existingItems[$bringKey] = dedupeBringSpec($spec);
+                } else {
+                    $errors[] = $name;
                 }
             } else {
                 $skipped++;
@@ -17924,23 +17960,28 @@ function bringAddItems(PDO $db): void {
         if ($result !== null) {
             $added++;
             $existingItems[$bringKey] = $spec;
+            $purchase[] = ['name' => $bringName, 'specification' => $spec];
+            $confirmedAdds[] = ['item' => $name, 'specification' => $spec];
         } else {
             $errors[] = $name;
         }
     }
 
     if ($added > 0 || $updated > 0) {
-        if ($added > 0) {
-            @unlink(__DIR__ . '/../data/smart_shopping_cache.json');
-        }
-        // Fire HA webhook for each newly added item
-        foreach ($items as $item) {
-            $iName = $item['name'] ?? '';
-            if ($iName === '') continue;
-            _fireHaWebhook('shopping_add', ['item' => $iName, 'specification' => $item['specification'] ?? '']);
-        }
+        @unlink(__DIR__ . '/../data/smart_shopping_cache.json');
     }
-    echo json_encode(['success' => true, 'added' => $added, 'updated' => $updated, 'skipped' => $skipped, 'errors' => $errors]);
+    foreach ($confirmedAdds as $event) {
+        _fireHaWebhook('shopping_add', $event);
+    }
+    // A partial batch is not an all-success acknowledgement. Preserve the
+    // confirmed counts, and never retry the entire batch automatically.
+    $result = ['success' => $errors === [], 'added' => $added, 'updated' => $updated,
+        'skipped' => $skipped, 'errors' => $errors];
+    if ($errors !== []) {
+        $result['error'] = 'Some Bring! changes could not be confirmed';
+        $result['error_key'] = 'error.bring_add';
+    }
+    echo json_encode($result);
 }
 
 function bringRemoveItem(): void {

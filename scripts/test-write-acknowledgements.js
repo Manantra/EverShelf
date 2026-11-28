@@ -137,6 +137,39 @@ async function testReplay() {
     assert.equal(paused.remaining.length, 2);
 }
 
+async function testBringAddAcknowledgement() {
+    const source = extract('async function addSeasonalSuggestion(name) {',
+        'async function removeSeasonalOutOfSeason(');
+    for (const success of [false, true]) {
+        const toasts = [];
+        let reloads = 0;
+        const context = {
+            api: async () => ({ success, error: success ? undefined : 'unconfirmed' }),
+            showLoading: () => {}, showToast: (...args) => toasts.push(args),
+            t: key => key, shoppingListUUID: 'qa-list',
+            loadShoppingList: async () => { reloads++; },
+        };
+        const add = vm.runInNewContext(source + '\naddSeasonalSuggestion;', context);
+        await add('Reis');
+        assert.equal(toasts.at(-1)[1], success ? 'success' : 'error');
+        assert.equal(reloads, success ? 1 : 0);
+    }
+    // A partial Bring batch must remain available for review, never be
+    // acknowledged as fully synced or automatically replayed on startup.
+    const op = { action: 'shopping_add', body: { items: [{name:'Reis'}, {name:'Bohnen'}] } };
+    const partial = await runReplay([op], async () => ({
+        success: false, added: 1, updated: 0, skipped: 0, errors: ['Bohnen'],
+        error: 'Some Bring! changes could not be confirmed',
+    }));
+    assert.equal(partial.synced, 0);
+    assert.equal(partial.remaining.length, 1);
+    assert.equal(partial.remaining[0]._needsReview, true);
+    const paused = await runReplay(partial.remaining, async () => {
+        throw new Error('Partial batch must not automatically replay');
+    });
+    assert.equal(paused.calls.length, 0);
+}
+
 async function runRemove(reply) {
     const shoppingItems = [{ name: 'Passierte', rawName: 'Passierte tomaten' }];
     const toasts = [];
@@ -185,6 +218,7 @@ async function testRemove() {
 (async () => {
     await testReplay();
     await testRemove();
+    await testBringAddAcknowledgement();
     console.log('All write acknowledgement regression tests passed.');
 })().catch(err => {
     console.error(err);

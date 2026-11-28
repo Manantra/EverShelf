@@ -1403,7 +1403,7 @@ async function discoverScaleGateway() {
 }
 
 // ===== i18n TRANSLATION SYSTEM =====
-const _I18N_VERSION = '20261127b'; // bump when translations change
+const _I18N_VERSION = '20261128a'; // bump when translations change
 let _i18nStrings = null;   // current language translations (flat)
 let _i18nFallback = null;  // English fallback (flat) — never Italian for other locales
 let _i18nLoadedVersion = null;
@@ -8564,10 +8564,14 @@ async function addSeasonalSuggestion(name) {
     if (!n) return;
     try {
         showLoading(true);
-        await api('shopping_add', {}, 'POST', {
+        const result = await api('shopping_add', {}, 'POST', {
             items: [{ name: n, specification: '🌿 ' + t('shopping.seasonal_spec') }],
             listUUID: shoppingListUUID,
         });
+        if (!result?.success) {
+            showToast(result?.error || t('error.add_to_list'), 'error');
+            return;
+        }
         showToast(t('toast.added_to_shopping') || t('shopping.seasonal_added_toast'), 'success');
         await loadShoppingList();
     } catch (e) {
@@ -16341,6 +16345,8 @@ async function addLowStockToBring() {
             );
         } else if (data.success && data.skipped > 0) {
             showToast(t('shopping.already_in_list_short'), 'info');
+        } else if (!data.success) {
+            showToast(data.error || t('error.add_to_list'), 'error');
         }
     } catch (e) {
         showToast(_isShoppingBringMode() ? t('error.bring_add') : t('error.add_to_list'), 'error');
@@ -19698,6 +19704,7 @@ async function addSmartToBring() {
             loadShoppingList();
         } else {
             showToast(result.error || t('error.generic'), 'error');
+            if (result.added > 0 || result.updated > 0) await loadShoppingList();
         }
     } catch (e) {
         showLoading(false);
@@ -20180,6 +20187,8 @@ async function addSmartItemQuick(globalIdx) {
             loadShoppingCount();
             updateShoppingTabCounts();
             showToast(t('shopping.added_one_inline').replace('{name}', apiName), 'success');
+        } else {
+            showToast(r.error || t('error.add_to_list'), 'error');
         }
     } catch (e) {
         showToast(t('error.network'), 'error');
@@ -20985,6 +20994,7 @@ async function addSelectedSuggestions() {
             suggestionItems = [];
         } else {
             showToast(data.error || t('error.generic'), 'error');
+            if (data.added > 0 || data.updated > 0) await loadShoppingList();
         }
     } catch (err) {
         showToast(t('error.connection'), 'error');
