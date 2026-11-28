@@ -91,6 +91,9 @@ jobs:
       - name: Verify direct and queued Home Assistant event parity and distinct concurrent writes
         run: python3 scripts/test-ha-webhook-event-matrix.py
 
+      - name: Verify atomic concurrent internal shopping batches
+        run: python3 scripts/test-shopping-concurrent-add.py
+
       - name: Verify secure Home Assistant sensor YAML exports
         run: node scripts/test-ha-sensor-auth-yaml.js
 
