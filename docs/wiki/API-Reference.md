@@ -281,6 +281,39 @@ Remove an item from the Bring! list.
 { "name": "Milk" }
 ```
 
+Removal (also `shopping_remove` in Bring! mode) requires an acknowledged
+write and a verified list readback showing the exact row is absent. If the
+client supplies `rawName`, that remote key must still exist. Unconfirmed
+removal returns `success: false`, `removed: false`; local purchased/dismiss
+markers are not set. A lost response can mean the remote write was applied,
+so refresh the list before retrying.
+
+### `bring_migrate_names` — POST
+
+Replace specific names with canonical shopping names. Preserve specifications
+by merging distinct parts into the replacement first. Verify the replacement
+and the unchanged source before removing the original; verify removal too.
+If a step fails, keep the source whenever it has not yet been removed.
+Report `migrated`, `skipped`, `errors` and `success: false` on partial
+failure. Existing confirmed changes are not undone. Generic deduplication
+uses the same safe ordering. Two rows can temporarily remain; the operation
+is not atomic across remote Bring! clients.
+
+### `bring_clean_specs` — POST
+
+Explicitly clear specifications. Return confirmed HTTP 2xx count
+(`cleaned`) and `errors`; partial failure sets `success: false`.
+
+### `bring_sync` — POST
+
+Refresh the smart cache, migrate names, dedupe, sync specifications, remove
+obsolete rows, add critical items and dedupe again. Stop subsequent stages
+after an unconfirmed stage, return prior stage summaries and
+`failed_stage` with `success: false`. A deliberate no-cache skip is not a
+transport failure. Cron also stops subsequent Bring! stages on failure,
+while continuing independent cron duties. The regular background schedule
+may try again later; there is no automatic full-batch retry in these endpoints.
+
 ### `smart_shopping` — GET
 Get smart shopping predictions based on consumption history.
 

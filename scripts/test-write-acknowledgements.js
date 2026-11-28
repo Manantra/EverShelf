@@ -215,10 +215,35 @@ async function testRemove() {
     assert.notEqual(r.toasts.at(-1)?.level, 'success', 'Queued is not persisted');
 }
 
+async function testBringMigrationAcknowledgement() {
+    const source = extract('async function migrateBringNames(btn) {','async function addSmartToBring() {');
+    for (const success of [false,true]) {
+        const toasts = [];
+        const status = {style:{},textContent:''};
+        const button = {disabled:false};
+        let reloads = 0;
+        const context = {
+            _isShoppingBringMode: () => true,
+            document: {getElementById: () => status},
+            api: async () => ({success,migrated:1,skipped:0,errors:success?0:1,error:'unconfirmed'}),
+            showToast: (...args) => toasts.push(args),
+            t: key => key,
+            loadShoppingList: () => {reloads++;},
+        };
+        const migrate = vm.runInNewContext(source+'\nmigrateBringNames;',context);
+        await migrate(button);
+        assert.equal(toasts.at(-1)[1],success?'success':'error');
+        assert.equal(reloads,1,'partial result refreshes list without confirming success');
+        assert.equal(button.disabled,false);
+        if (!success) assert.ok(status.textContent.includes('shopping.migration_error_suffix'));
+    }
+}
+
 (async () => {
     await testReplay();
     await testRemove();
     await testBringAddAcknowledgement();
+    await testBringMigrationAcknowledgement();
     console.log('All write acknowledgement regression tests passed.');
 })().catch(err => {
     console.error(err);
