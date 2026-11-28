@@ -284,6 +284,20 @@ Remove an item from the Bring! list.
 ### `smart_shopping` — GET
 Get smart shopping predictions based on consumption history.
 
+### `shopping_add` — POST (internal mode)
+
+Adds or updates a batch of shopping entries using the same item-object format
+as `bring_add`. The local batch is atomic: lookup and mutation run under one
+SQLite write transaction; a failed batch does not retain partial changes.
+Concurrent requests for the same generic/canonical item create at most one
+row through this shared add core. Existing specifications are replaced
+according to the current update rules, not summed. A successful response
+contains `added`, `updated`, `skipped`, and `errors` counts/list. A busy
+database returns HTTP 503 with `error: database_busy`; other DB failures return
+HTTP 500. New-entry notifications are attempted after commit, outside the
+write lock, and are best effort. Other shopping writers and the remote Bring!
+list are not covered by this local concurrency guarantee.
+
 ### `shopping_remove` — POST
 Remove one or more rows from the active shopping list (internal list, or the Bring!
 mirror when `SHOPPING_MODE=bring`).

@@ -14374,15 +14374,26 @@ function bringRequest(string $method, string $url, ?string $body = null): ?array
  * Load and cache the Bring! IT↔DE catalog mapping.
  * Returns ['de2it' => [German => Italian], 'it2de' => [italian_lower => German]]
  */
-function bringCatalog(): array {
+function bringCatalog(bool $cacheOnly = false): array {
+    // Internal shopping transactions use a prepared local snapshot: no HTTP
+    // lookup may occur while SQLite owns the write lock.
+    if (isset($GLOBALS['_shoppingWriteCatalog'])) return $GLOBALS['_shoppingWriteCatalog'];
     $cacheFile = __DIR__ . '/../data/bring_catalog.json';
     
     // Cache for 24 hours
     if (file_exists($cacheFile) && filemtime($cacheFile) > time() - 86400) {
         EverLog::debug('bringCatalog');
-        return json_decode(file_get_contents($cacheFile), true) ?: ['de2it' => [], 'it2de' => []];
+        $cached = json_decode((string)@file_get_contents($cacheFile), true);
+        return is_array($cached) && is_array($cached['de2it'] ?? null) && is_array($cached['it2de'] ?? null)
+            ? $cached : ['de2it' => [], 'it2de' => []];
     }
     
+    if ($cacheOnly) {
+        $cached = is_file($cacheFile) ? json_decode((string)@file_get_contents($cacheFile), true) : null;
+        return is_array($cached) && isset($cached['de2it'], $cached['it2de'])
+            && is_array($cached['de2it']) && is_array($cached['it2de'])
+            ? $cached : ['de2it' => [], 'it2de' => []];
+    }
     $json = @file_get_contents('https://web.getbring.com/locale/articles.it-IT.json');
     if (!$json) return ['de2it' => [], 'it2de' => []];
     
@@ -20168,13 +20179,13 @@ function shoppingAdd(PDO $db): void {
     }
     $input = json_decode(file_get_contents('php://input'), true) ?? [];
     try {
-        dbWithRetry(function () use ($db, $input): void {
-            shoppingAddInternal($db, $input);
-        });
+        shoppingAddInternal($db, $input);
     } catch (\PDOException $e) {
         EverLog::error('shoppingAdd db error', ['msg' => $e->getMessage()]);
-        http_response_code(500);
-        echo json_encode(['success' => false, 'error' => 'Database busy — please retry']);
+        $busy = str_contains($e->getMessage(), 'database is locked');
+        http_response_code($busy ? 503 : 500);
+        echo json_encode(['success' => false, 'error' => $busy ? 'database_busy' : 'shopping_add_failed',
+            'error_key' => $busy ? '' : 'error.add_to_list']);
     }
 }
 
@@ -20188,18 +20199,66 @@ function shoppingAddInternal(PDO $db, array $input): void {
  * @return array{added:int,updated:int,skipped:int,errors:array}
  */
 function shoppingAddItemsCore(PDO $db, array $items): array {
+    // Prepare catalog data outside the lock. In internal mode use only the
+    // local cache (even if stale); never contact Bring for a local add.
+    $catalog = bringCatalog(!isShoppingBringMode());
+    $previous = $GLOBALS['_shoppingWriteCatalog'] ?? null;
+    $GLOBALS['_shoppingWriteCatalog'] = $catalog;
+    try {
+        [$result, $events] = dbWithRetry(function () use ($db, $items): array {
+            dbBeginImmediate($db);
+            try {
+                // A failed transaction/retry must never reuse a stale blocklist.
+                $GLOBALS['_bringActiveBlocklist'] = null;
+                $out = shoppingAddItemsUnderLock($db, $items);
+                dbCommit($db);
+                return $out;
+            } catch (Throwable $e) {
+                dbRollback($db);
+                throw $e;
+            } finally {
+                $GLOBALS['_bringActiveBlocklist'] = null;
+            }
+        });
+    } finally {
+        if ($previous === null) unset($GLOBALS['_shoppingWriteCatalog']);
+        else $GLOBALS['_shoppingWriteCatalog'] = $previous;
+    }
+    // The entire batch is durable now. Never retry committed writes because
+    // notification delivery failed; no network I/O occurs under the lock.
+    foreach ($events as $event) {
+        try {
+            _fireHaWebhook('shopping_add', $event);
+        } catch (Throwable $e) {
+            EverLog::warn('shopping add notification failed after commit');
+        }
+    }
+    return $result;
+}
+
+/** Called exclusively inside the shopping batch's IMMEDIATE transaction. */
+function shoppingAddItemsUnderLock(PDO $db, array $items): array {
     $added = 0; $updated = 0; $skipped = 0;
+    $events = [];
     foreach ($items as $item) {
         $name    = trim($item['name'] ?? '');
         if ($name === '') continue;
         $rawName = trim($item['rawName'] ?? $item['raw_name'] ?? $name);
         $spec    = $item['specification'] ?? '';
         $updateSpec = !empty($item['update_spec']);
+        $generic = shoppingResolveGenericName($db, $name, $rawName) ?: computeShoppingName($name);
+        $listName = $generic !== '' ? $generic : $name;
         $existing = internalFindShoppingListRowByGeneric($db, $name, $rawName);
         if (!$existing) {
             $stmt = $db->prepare("SELECT id, specification, raw_name FROM shopping_list WHERE lower(name) = lower(?)");
             $stmt->execute([$name]);
             $existing = $stmt->fetch(PDO::FETCH_ASSOC) ?: null;
+            // The canonical stored name must also agree with the unique index.
+            if (!$existing && $listName !== $name) {
+                $stmt->execute([$listName]);
+                $existing = $stmt->fetch(PDO::FETCH_ASSOC) ?: null;
+            }
+            $stmt->closeCursor();
         }
         if ($existing) {
             $newSpec = $spec !== '' ? dedupeBringSpec($spec) : (string)($existing['specification'] ?? '');
@@ -20212,12 +20271,10 @@ function shoppingAddItemsCore(PDO $db, array $items): array {
                 $skipped++;
             }
         } else {
-            $generic = shoppingResolveGenericName($db, $name, $rawName) ?: computeShoppingName($name);
             if (bringIsPurchasedBlocked($db, $name, $generic)) {
                 bringClearPurchasedNames($db, [$name, $rawName, $generic]);
             }
             // Always store the generic as list title; keep brand/specific in raw_name
-            $listName = $generic !== '' ? $generic : $name;
             $listRaw  = ($rawName !== '' && strcasecmp($rawName, $listName) !== 0) ? $rawName : $name;
             if (strcasecmp($listRaw, $listName) === 0) {
                 $listRaw = $name !== $listName ? $name : $rawName;
@@ -20225,10 +20282,10 @@ function shoppingAddItemsCore(PDO $db, array $items): array {
             $db->prepare("INSERT INTO shopping_list (name, raw_name, specification) VALUES (?, ?, ?)")
                ->execute([$listName, $listRaw, dedupeBringSpec($spec)]);
             $added++;
-            _fireHaWebhook('shopping_add', ['item' => $listName, 'specification' => $spec]);
+            $events[] = ['item' => $listName, 'specification' => $spec];
         }
     }
-    return ['added' => $added, 'updated' => $updated, 'skipped' => $skipped, 'errors' => []];
+    return [['added' => $added, 'updated' => $updated, 'skipped' => $skipped, 'errors' => []], $events];
 }
 
 function templatesList(PDO $db): void {
@@ -20313,6 +20370,7 @@ function templatesApply(PDO $db): void {
     $stmt = $db->prepare('SELECT name, items_json FROM shopping_templates WHERE id = ?');
     $stmt->execute([$id]);
     $row = $stmt->fetch(PDO::FETCH_ASSOC);
+    $stmt->closeCursor(); // release read snapshot before starting IMMEDIATE write
     if (!$row) {
         http_response_code(404);
         echo json_encode(['success' => false, 'error' => 'not_found']);

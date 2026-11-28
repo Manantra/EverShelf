@@ -13,6 +13,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Heavy items** — Receipt OCR, voice commands, geofencing, AGP 9 / SDK 37 (separate projects).
 - **CI INDEX drift job** — `regen-code-index` in `.github/workflows/ci.yml` needs a `workflow`-scoped PAT to push; until then run `bash scripts/gen-code-index.sh` locally (see `todo/CI-INDEX-NOTE.md`).
 
+## [1.16.41] - 2026-11-29 (Concurrent internal shopping batches, draft)
+
+### Atomic internal shopping additions (Issue #49)
+
+- Serialize lookup, generic/canonical matching, blocklist changes and
+  insert/update in one SQLite IMMEDIATE transaction. Roll back the entire
+  batch before retrying a locked database; distinguish actual busy errors.
+- Emit shopping_add notifications only after commit, outside the pantry
+  lock. Notification failures do not retry committed writes.
+- Release template read cursor before the write; recipe and shopping
+  templates share the same local core. Existing specification update
+  semantics remain unchanged (last committed update wins, not additive).
+- Prepare catalog data before the transaction; internal additions use a
+  local snapshot only, even with a missing or stale catalog.
+- Isolated multi-process HTTP tests cover repeated same-item races,
+  generic aliases, conflicting specifications, templates, recipes,
+  rollback including blocklist, and direct/queued notification delivery.
+- Scope is the shared local add core, not all other cron/cleanup writers
+  or remote Bring! list concurrency. No production change.
+
+**Draft stacked on v1.16.40 (#51).**
+
 ## [1.16.40] - 2026-11-28 (Bring! write acknowledgements, draft)
 
 ### Correct Bring! add results and notifications (Issue #48)
