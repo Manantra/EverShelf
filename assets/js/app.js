@@ -1403,7 +1403,7 @@ async function discoverScaleGateway() {
 }
 
 // ===== i18n TRANSLATION SYSTEM =====
-const _I18N_VERSION = '20261129c'; // bump when translations change
+const _I18N_VERSION = '20261129d'; // bump when translations change
 let _i18nStrings = null;   // current language translations (flat)
 let _i18nFallback = null;  // English fallback (flat) — never Italian for other locales
 let _i18nLoadedVersion = null;
@@ -22236,14 +22236,44 @@ function _parseRecipeQtyString(qtyStr) {
     return { val, unit };
 }
 
+// Match the backend pack contract: a measured recipe quantity is never a pack count.
+function _recipeMeasuredPack(product) {
+    const size = Number(product.default_quantity);
+    const unit = String(product.package_unit || '').trim().toLowerCase();
+    if (!Number.isFinite(size) || size <= 0 || !['g','kg','ml','l','lt'].includes(unit)) return null;
+    const base = size * (['kg','l','lt'].includes(unit) ? 1000 : 1);
+    return Number.isFinite(base) ? { size: base, unit: ['g','kg'].includes(unit) ? 'g' : 'ml' } : null;
+}
+
+function _recipePackNeed(ing, product) {
+    const label = String(ing.qty || '').trim();
+    let value, unit;
+    if (label && !/^\d+(?:[.,]\d+)?$/.test(label)) {
+        const m = label.match(/^(\d+(?:[.,]\d+)?)\s*(g|gr|gramm(?:i|o)?|kg|ml|cl|dl|l|lt|litr[io]|conf(?:ezion[ei])?|pack(?:s)?|packung(?:en)?)$/iu);
+        if (!m) return null;
+        value = Number(m[1].replace(',', '.'));
+        unit = m[2].toLowerCase();
+    } else {
+        value = label ? Number(label.replace(',', '.')) : Number(ing.qty_number);
+        unit = String(ing.unit || '').trim().toLowerCase();
+    }
+    if (!Number.isFinite(value) || value <= 0) return null;
+    const pack = _recipeMeasuredPack(product);
+    if (/^(conf(?:ezion[ei])?|packs?|packung(?:en)?)$/u.test(unit)) {
+        return { value: pack ? value * pack.size : value, unit: pack?.unit || 'conf' };
+    }
+    const mass = { g:1, gr:1, gramm:1, grammi:1, grammo:1, kg:1000 };
+    const volume = { ml:1, cl:10, dl:100, l:1000, lt:1000, litri:1000, litro:1000 };
+    const factors = pack?.unit === 'g' ? mass : pack?.unit === 'ml' ? volume : {};
+    const factor = Object.prototype.hasOwnProperty.call(factors, unit) ? factors[unit] : undefined;
+    return factor && Number.isFinite(value * factor) ? { value: value * factor, unit: pack.unit } : null;
+}
+
 function _normalizeRecipeIngQtyNumber(ing) {
     const parsed = _parseRecipeQtyString(ing.qty || '');
     const recipeVal = parsed.val;
     const recipeUnit = parsed.unit;
     const unit = ing.inventory_unit || 'pz';
-    const pkgSize = parseFloat(ing.default_quantity) || 0;
-    const pkgUnit = (ing.package_unit || '').toLowerCase();
-    const isConfSub = unit === 'conf' && pkgSize > 0 && (pkgUnit === 'g' || pkgUnit === 'ml');
     let useQty = parseFloat(ing.qty_number) || 0;
     const stockPieces = parseFloat(ing.inventory_qty_total ?? ing.inventory_qty) || 0;
 
@@ -22254,17 +22284,12 @@ function _normalizeRecipeIngQtyNumber(ing) {
         return useQty;
     }
 
-    if (isConfSub && recipeVal > 0 && recipeUnit === pkgUnit) {
-        useQty = recipeVal;
-        ing.qty_number = Math.round(useQty * 1000) / 1000;
-        ing.qty = Math.round(useQty) + ' ' + pkgUnit;
-    } else if (isConfSub && useQty > 0 && useQty <= (parseFloat(ing.inventory_qty_total ?? ing.inventory_qty) || 0)) {
-        // Legacy: qty_number stored as conf count — convert to sub-units only if not matching recipe string
-        if (!(recipeVal > 0 && recipeUnit === pkgUnit)) {
-            useQty = Math.round(useQty * pkgSize);
-            ing.qty_number = useQty;
-            ing.qty = useQty + ' ' + pkgUnit;
-        }
+    if (unit === 'conf') {
+        const need = _recipePackNeed(ing, ing);
+        if (!need || !Number.isFinite(need.value) || Math.round(need.value * 1000) <= 0) return null;
+        useQty = Math.round(need.value * 1000) / 1000;
+        ing.qty_number = useQty;
+        ing.qty = useQty + ' ' + need.unit;
     }
     return useQty;
 }
@@ -22340,17 +22365,9 @@ function _recipeGetClosedProductBaseQty(ing) {
     const pkgUnit = (ing.package_unit || '').toLowerCase();
     // Countable items: one piece = one unit — ignore default_quantity weight in grams
     if (unit === 'pz') return 1;
-    if (unit === 'conf' && pkgSize > 0 && (pkgUnit === 'g' || pkgUnit === 'ml')) {
-        return pkgSize;
-    }
-    if (unit === 'conf' && pkgSize > 0) {
-        return pkgSize;
-    }
+    if (unit === 'conf') return _recipeMeasuredPack(ing)?.size || 1;
     if (pkgSize > 0 && (unit === 'g' || unit === 'ml')) {
         return pkgSize;
-    }
-    if (unit === 'conf') {
-        return 1;
     }
     return 0;
 }
@@ -22366,11 +22383,17 @@ function _recipeShouldUseAllRemainder(remainDisp, ing, stockDisp = 0) {
 }
 
 function _computeRecipeIngStockHint(ing, totalStockQty) {
-    _normalizeRecipeIngQtyNumber(ing);
+    if (_normalizeRecipeIngQtyNumber(ing) === null) {
+        ing.recipe_qty_unverified = true;
+        for (const key of ['stock_have','stock_remain','stock_unit','package_base','use_all_suggested']) delete ing[key];
+        return null;
+    }
+    delete ing.recipe_qty_unverified;
     const unit = ing.inventory_unit || 'pz';
-    const pkgSize = parseFloat(ing.default_quantity) || 0;
-    const pkgUnit = (ing.package_unit || '').toLowerCase();
-    const isConfSub = unit === 'conf' && pkgSize > 0 && (pkgUnit === 'g' || pkgUnit === 'ml');
+    const pack = unit === 'conf' ? _recipeMeasuredPack(ing) : null;
+    const pkgSize = pack?.size || 0;
+    const pkgUnit = pack?.unit || '';
+    const isConfSub = !!pack;
     let useQty = parseFloat(ing.qty_number) || 0;
     let stockDisp, useDisp, dispUnit;
 
@@ -22386,20 +22409,15 @@ function _computeRecipeIngStockHint(ing, totalStockQty) {
 
     let remainDisp = Math.max(0, stockDisp - useDisp);
     let useAll = false;
-    if (stockDisp > 0 && useDisp > 0 && _recipeShouldUseAllRemainder(remainDisp, ing, stockDisp)) {
+    if (unit !== 'conf' && stockDisp > 0 && useDisp > 0 && _recipeShouldUseAllRemainder(remainDisp, ing, stockDisp)) {
         useAll = true;
         useDisp = stockDisp;
         remainDisp = 0;
         ing.use_all_suggested = true;
-        if (isConfSub) {
-            ing.qty_number = Math.round(useDisp * 10) / 10;
-            ing.qty = Math.round(useDisp) + ' ' + pkgUnit;
-        } else {
-            ing.qty_number = Math.round(totalStockQty * 1000) / 1000;
-            ing.qty = unit === 'pz'
-                ? _recipeFormatPieceQtyLabel(totalStockQty)
-                : Math.round(totalStockQty) + ' ' + unit;
-        }
+        ing.qty_number = Math.round(totalStockQty * 1000) / 1000;
+        ing.qty = unit === 'pz'
+            ? _recipeFormatPieceQtyLabel(totalStockQty)
+            : Math.round(totalStockQty) + ' ' + unit;
     } else {
         delete ing.use_all_suggested;
     }
@@ -22525,7 +22543,7 @@ async function enrichRecipeIngredientsStock(recipe) {
                 ing.package_unit = pick.package_unit;
                 if (pick.location) ing.location = pick.location;
             }
-            _computeRecipeIngStockHint(ing, totalStock);
+            if (_computeRecipeIngStockHint(ing, totalStock) === null) continue;
             _recipeClampQtyForServings(ing, Math.max(1, parseInt(recipe.persons, 10) || 1));
         }
     } catch (e) {
@@ -22539,18 +22557,15 @@ function _updateRecipeStockHintsAfterScale(ratio) {
     document.querySelectorAll('#recipe-content .recipe-ingredient[data-ing-idx]').forEach(li => {
         const idx = parseInt(li.dataset.ingIdx, 10);
         const ing = ings[idx];
-        if (!ing || ing.stock_have == null) return;
+        if (!ing || ing.stock_have == null || ing.recipe_qty_unverified) return;
         const baseUse = parseFloat(li.dataset.baseQty || '0');
         if (baseUse <= 0) return;
         const unit = ing.inventory_unit || 'pz';
-        const pkgSize = parseFloat(ing.default_quantity) || 0;
-        const pkgUnit = (ing.package_unit || '').toLowerCase();
-        const isConfSub = unit === 'conf' && pkgSize > 0 && (pkgUnit === 'g' || pkgUnit === 'ml');
         const stockDisp = ing.stock_have;
         let useDisp = baseUse * ratio;
         let remainDisp = Math.max(0, stockDisp - useDisp);
         let useAll = false;
-        if (stockDisp > 0 && useDisp > 0 && _recipeShouldUseAllRemainder(remainDisp, ing, stockDisp)) {
+        if (unit !== 'conf' && stockDisp > 0 && useDisp > 0 && _recipeShouldUseAllRemainder(remainDisp, ing, stockDisp)) {
             useAll = true;
             useDisp = stockDisp;
             remainDisp = 0;
@@ -22567,7 +22582,10 @@ function _updateRecipeStockHintsAfterScale(ratio) {
 
 async function useRecipeIngredient(idx, productId, location, qtyNumber, btn, recipeQty) {
     if (btn.disabled) return;
-    if (!qtyNumber || qtyNumber <= 0) qtyNumber = 1;
+    if (!Number.isFinite(Number(qtyNumber)) || Number(qtyNumber) <= 0) {
+        showToast(t('error.invalid_quantity'), 'error');
+        return;
+    }
     
     _recipeUseContext = { idx, productId, btn, qtyNumber, recipeQty };
     _recipeUseConfMode = null;
@@ -22593,9 +22611,23 @@ async function useRecipeIngredient(idx, productId, location, qtyNumber, btn, rec
         }
         
         const unit = items[0].unit || 'pz';
-        const pkgSize = parseFloat(items[0].default_quantity) || 0;
-        const pkgUnit = items[0].package_unit || '';
-        const isConf = unit === 'conf' && pkgSize > 0 && pkgUnit;
+        const pack = unit === 'conf' ? _recipeMeasuredPack(items[0]) : null;
+        const pkgSize = pack?.size || parseFloat(items[0].default_quantity) || 0;
+        const pkgUnit = pack?.unit || items[0].package_unit || '';
+        const isConf = !!pack;
+        if (unit === 'conf') {
+            const li = btn.closest?.('.recipe-ingredient');
+            const label = li?.querySelector('.recipe-ing-qty')?.textContent || recipeQty || '';
+            const need = _recipePackNeed({qty: label, qty_number: qtyNumber}, items[0]);
+            if (!need || !Number.isFinite(need.value) || need.value <= 0) {
+                _recipeUseContext = null;
+                showToast(t('error.unit_mismatch', {unit: pkgUnit || unit}), 'error');
+                return;
+            }
+            qtyNumber = need.value;
+            recipeQty = qtyNumber + ' ' + need.unit;
+            Object.assign(_recipeUseContext, {qtyNumber, recipeQty});
+        }
         
         // Find opened package location
         const openedItem = items.find(_isOpenedInventoryItem);
@@ -22629,7 +22661,7 @@ async function useRecipeIngredient(idx, productId, location, qtyNumber, btn, rec
 
             // qtyNumber from recipe is in sub-units (g, ml)
             const step = getSubUnitStep(pkgUnit);
-            defaultQtyValue = (pkgUnit === 'g' || pkgUnit === 'ml') ? Math.round(qtyNumber) : Math.round(qtyNumber * 10) / 10;
+            defaultQtyValue = Math.round(qtyNumber * 1000) / 1000;
             targetUnit = subLabel;
             targetQty = defaultQtyValue;
 
@@ -22760,13 +22792,16 @@ function switchRecipeUseUnit(mode) {
     const qtyInput = document.getElementById('ruse-quantity');
     const hint = document.getElementById('ruse-hint');
     
+    if (mode === _recipeUseConfMode._activeUnit) return;
+    const current = Number(qtyInput.value);
+    const valid = Number.isFinite(current) && current > 0;
     if (mode === 'sub') {
         subBtn.classList.add('active');
         confBtn.classList.remove('active');
         _recipeUseConfMode._activeUnit = 'sub';
         const step = getSubUnitStep(_recipeUseConfMode.packageUnit);
         const subQty = _recipeUseContext.qtyNumber || step;
-        qtyInput.value = subQty;
+        qtyInput.value = valid ? Math.round(current * _recipeUseConfMode.packageSize * 1000) / 1000 : '';
         qtyInput.step = step;
         qtyInput.min = step;
         if (hint) hint.textContent = t('recipes.quantity_in_total').replace('{unit}', _recipeUseConfMode.subLabel).replace('{total}', Math.round(_recipeUseConfMode.totalSub) + _recipeUseConfMode.subLabel);
@@ -22778,13 +22813,14 @@ function switchRecipeUseUnit(mode) {
         confBtn.classList.add('active');
         subBtn.classList.remove('active');
         _recipeUseConfMode._activeUnit = 'conf';
-        qtyInput.value = 1;
-        qtyInput.step = 0.5;
-        qtyInput.min = 0.5;
+        const packQty = _recipeUseContext.qtyNumber / _recipeUseConfMode.packageSize;
+        qtyInput.value = valid ? Math.round(current / _recipeUseConfMode.packageSize * 1000000) / 1000000 : '';
+        qtyInput.step = 'any';
+        qtyInput.min = 0.000001;
         if (hint) hint.textContent = t('recipes.packs_of_have').replace('{size}', `${_recipeUseConfMode.packageSize}${_recipeUseConfMode.subLabel}`).replace('{count}', _recipeUseConfMode.totalConf.toFixed(1));
         // Packs mode: hide live scale target (scale reads g/ml, not packs)
         if (_recipeUseContext) {
-            _recipeUseContext.targetQty = 1;
+            _recipeUseContext.targetQty = packQty;
             _recipeUseContext.targetUnit = t('recipes.packs_label');
         }
     }
@@ -22829,17 +22865,18 @@ async function submitRecipeUse(useAll) {
     let qty;
     if (useAll) {
         qty = locItems.reduce((s, i) => s + parseFloat(i.quantity || 0), 0) || 0;
-        if (qty <= 0) {
-            qty = parseFloat(document.getElementById('ruse-quantity').value) || 1;
-        }
     } else {
-        qty = parseFloat(document.getElementById('ruse-quantity').value) || 1;
+        qty = Number(document.getElementById('ruse-quantity').value);
         if (_recipeUseConfMode && _recipeUseConfMode._activeUnit === 'sub') {
             qty = qty / _recipeUseConfMode.packageSize;
         }
     }
 
     const totalAtLoc = locItems.reduce((s, i) => s + parseFloat(i.quantity || 0), 0);
+    if (!Number.isFinite(qty) || qty <= 0 || (_recipeUseConfMode && qty > totalAtLoc + 0.000001)) {
+        showToast(t('error.invalid_quantity'), 'error');
+        return;
+    }
     const consumesAllAtLoc = totalAtLoc > 0 && qty >= totalAtLoc * 0.999;
     if (useAll || consumesAllAtLoc) {
         const locInfo = LOCATIONS[location] || { label: location };
@@ -23107,6 +23144,7 @@ function scaleRecipePersons(delta) {
 
     const ratio = _recipeBasePersons > 0 ? (newPersons / _recipeBasePersons) : 1;
     document.querySelectorAll('#recipe-content .recipe-ingredient').forEach(li => {
+        if (_cachedRecipe?.recipe?.ingredients?.[Number(li.dataset.ingIdx)]?.recipe_qty_unverified) return;
         const baseQty   = parseFloat(li.dataset.baseQty || '0');
         const baseStr   = li.dataset.baseQtyStr || '';
         const qtySpan   = li.querySelector('.recipe-ing-qty');
@@ -23117,8 +23155,8 @@ function scaleRecipePersons(delta) {
             const m = baseStr.match(/^(\d+(?:[.,]\d+)?)\s*(.*)/);
             const unitSuffix = m ? m[2].trim() : '';
             const scaled = baseQty * ratio;
-            // Round sensibly: integers for whole counts, 1 decimal for fractional
-            const rounded = scaled < 10 ? (Math.round(scaled * 10) / 10) : Math.round(scaled);
+            // Preserve decimal quantities when scaling pack contents.
+            const rounded = Math.round(scaled * 1000) / 1000;
             qtySpan.textContent = unitSuffix ? `${rounded} ${unitSuffix}` : String(rounded);
         }
     });
@@ -23137,11 +23175,11 @@ function scaleRecipePersons(delta) {
 function _scaledRecipeIngQty(ing, ratio) {
     const baseStr = String(ing.qty || '').trim();
     const baseQty = parseFloat(ing.qty_number || 0);
-    if (!(baseQty > 0) || !ratio || ratio === 1) return baseStr;
+    if (ing.recipe_qty_unverified || !(baseQty > 0) || !ratio || ratio === 1) return baseStr;
     const m = baseStr.match(/^(\d+(?:[.,]\d+)?)\s*(.*)/);
     const unitSuffix = m ? m[2].trim() : String(ing.unit || '').trim();
     const scaled = baseQty * ratio;
-    const rounded = scaled < 10 ? (Math.round(scaled * 10) / 10) : Math.round(scaled);
+    const rounded = Math.round(scaled * 1000) / 1000;
     return unitSuffix ? `${rounded} ${unitSuffix}` : String(rounded);
 }
 
@@ -23319,11 +23357,11 @@ function _recipeShoppingRecipeScaled(recipe) {
     if (ratio === 1 || !recipe) return recipe;
     const scaleIng = (ing) => {
         const baseQty = parseFloat(ing && ing.qty_number || 0);
-        if (!(baseQty > 0)) return ing;
+        if (ing?.recipe_qty_unverified || !(baseQty > 0)) return ing;
         const m = String(ing.qty || '').trim().match(/^(\d+(?:[.,]\d+)?)\s*(.*)/);
         const unitSuffix = m ? m[2].trim() : '';
         const scaled = baseQty * ratio;
-        const rounded = scaled < 10 ? (Math.round(scaled * 10) / 10) : Math.round(scaled);
+        const rounded = Math.round(scaled * 1000) / 1000;
         return Object.assign({}, ing, {
             qty_number: rounded,
             qty: unitSuffix ? `${rounded} ${unitSuffix}` : String(rounded),
@@ -23383,7 +23421,7 @@ function renderRecipeShoppingPlan() {
     if (!box || !plan) return;
 
     const items = plan.items || [];
-    const toBuy = items.filter(it => it.state === 'missing' || it.state === 'partial');
+    const toBuy = items.filter(it => !it.quantity_unverified && ( it.state === 'missing' || it.state === 'partial'));
     const listed = items.filter(it => it.state === 'listed');
     _recipeShoppingToBuy = toBuy;
 
@@ -23528,7 +23566,7 @@ async function renderRecipe(r) {
             const loc = ing.location || 'dispensa';
             const locJs = String(loc).replace(/'/g, "\\'");
             const alreadyUsed = ing.used === true;
-            const qtyNum = Math.round((ing.qty_number || 0) * 10) / 10;
+            const qtyNum = Math.round((ing.qty_number || 0) * 1000) / 1000;
             html += `<li class="recipe-ingredient${alreadyUsed ? ' recipe-ing-used' : ''}" id="recipe-ing-${idx}" data-ing-idx="${idx}" data-product-id="${ing.product_id}" data-location="${escapeHtml(loc)}" data-base-qty="${ing.qty_number || 0}" data-base-qty-str="${escapeHtml(ing.qty || '')}">`;
             html += `<span class="recipe-ing-text recipe-ing-open-use" title="${escapeHtml(t('cooking.ingredient_open_use'))}" role="button" tabindex="0">`;
             html += `<strong class="recipe-ing-name">${escapeHtml(ing.name)}</strong>${ing.brand ? ' <em>(' + escapeHtml(ing.brand) + ')</em>' : ''}: <span class="recipe-ing-qty">${escapeHtml(ing.qty)}</span>${ing.use_all_suggested ? ' ♻️' : ''} ✅`;
@@ -23554,6 +23592,8 @@ async function renderRecipe(r) {
             html += `</span>`;
             if (alreadyUsed) {
                 html += `<button class="btn-use-ingredient btn-used" disabled>${t('cooking.ingredient_used')}</button>`;
+            } else if (ing.recipe_qty_unverified) {
+                html += `<button class="btn-use-ingredient" disabled title="${escapeHtml(t('error.invalid_quantity'))}">${escapeHtml(t('error.invalid_quantity'))}</button>`;
             } else {
                 html += `<button class="btn-use-ingredient" onclick="useRecipeIngredient(${idx}, ${ing.product_id}, '${locJs}', ${qtyNum}, this, '${(ing.qty || '').replace(/'/g, "&apos;")}')" title="${t('cooking.ingredient_deduct_title')}">${t('cooking.ingredient_use_btn')}</button>`;
             }
@@ -25686,7 +25726,7 @@ function navigateCookingStep(delta) {
 
 function cookingUseIngredient(idx, productId, location, qtyNumber, btn) {
     // Reuse the same modal used in the recipe dialog
-    useRecipeIngredient(idx, productId, location, qtyNumber, btn);
+    useRecipeIngredient(idx, productId, location, qtyNumber, btn, _cookingRecipe?.ingredients?.[idx]?.qty);
     // Mark ingredient as used so it's hidden from further steps
     if (_cookingRecipe && _cookingRecipe.ingredients && _cookingRecipe.ingredients[idx]) {
         _cookingRecipe.ingredients[idx].used = true;

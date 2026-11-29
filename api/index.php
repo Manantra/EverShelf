@@ -11779,17 +11779,11 @@ function recipeGetClosedProductBaseQty(array $ing): float {
     if ($unit === 'pz') {
         return 1.0;
     }
-    if ($unit === 'conf' && $pkgSize > 0 && in_array($pkgUnit, ['g', 'ml'], true)) {
-        return $pkgSize;
-    }
-    if ($unit === 'conf' && $pkgSize > 0) {
-        return $pkgSize;
+    if ($unit === 'conf') {
+        return recipeMeasuredPack($ing)['size'] ?? 1.0;
     }
     if ($pkgSize > 0 && in_array($unit, ['g', 'ml'], true)) {
         return $pkgSize;
-    }
-    if ($unit === 'conf') {
-        return 1.0;
     }
     return 0.0;
 }
@@ -11887,24 +11881,22 @@ function recipeFinalizeIngQty(array &$ing, float $totalStockQty): void {
     $recipeVal = $parsed['val'];
     $recipeUnit = $parsed['unit'];
     $unit = $ing['inventory_unit'] ?? 'pz';
-    $pkgSize = (float)($ing['default_quantity'] ?? 0);
-    $pkgUnit = strtolower($ing['package_unit'] ?? '');
-    $isConfSub = ($unit === 'conf' && $pkgSize > 0 && in_array($pkgUnit, ['g', 'ml'], true));
-
+    $pack = $unit === 'conf' ? recipeMeasuredPack($ing) : null;
+    $isConfSub = $pack !== null;
+    $pkgSize = $pack['size'] ?? 0;
+    $pkgUnit = $pack['unit'] ?? '';
+    if ($unit === 'conf' && !recipeNormalizePackNeed($ing, $ing)) {
+        recipeFlagUnverifiedPackNeed($ing);
+        return;
+    }
     $useQty = (float)($ing['qty_number'] ?? 0);
+    unset($ing['use_all_suggested']);
 
     // Piece inventory: always count in pz (or fractions), never grams via default_quantity
     if ($unit === 'pz') {
         $useQty = recipeResolvePieceQty($useQty, $recipeVal, $recipeUnit, $totalStockQty);
         $ing['qty_number'] = round($useQty, 3);
         $ing['qty'] = recipeFormatPieceQtyLabel($useQty);
-    }
-
-    // conf+weight: always prefer the recipe amount from the qty string (not inventory conf count)
-    if ($isConfSub && $recipeVal > 0 && $recipeUnit === $pkgUnit) {
-        $useQty = $recipeVal;
-        $ing['qty_number'] = round($useQty, 3);
-        $ing['qty'] = round($useQty) . ' ' . $pkgUnit;
     }
 
     if ($isConfSub) {
@@ -11924,21 +11916,16 @@ function recipeFinalizeIngQty(array &$ing, float $totalStockQty): void {
         return;
     }
 
-    $remainDisp = $stockDisp - $useDisp;
-    if (recipeShouldUseAllRemainder($remainDisp, $ing, $stockDisp)) {
+    $remainDisp = max(0, $stockDisp - $useDisp);
+    if ($unit !== 'conf' && recipeShouldUseAllRemainder($remainDisp, $ing, $stockDisp)) {
         $ing['use_all_suggested'] = true;
         $useDisp = $stockDisp;
         $remainDisp = 0;
-        if ($isConfSub) {
-            $ing['qty_number'] = round($useDisp, 1);
-            $ing['qty'] = round($useDisp) . ' ' . $pkgUnit;
+        $ing['qty_number'] = round($totalStockQty, 3);
+        if ($unit === 'pz') {
+            $ing['qty'] = recipeFormatPieceQtyLabel((float)$totalStockQty);
         } else {
-            $ing['qty_number'] = round($totalStockQty, 3);
-            if ($unit === 'pz') {
-                $ing['qty'] = recipeFormatPieceQtyLabel((float)$totalStockQty);
-            } else {
-                $ing['qty'] = round($totalStockQty, ($unit === 'g' || $unit === 'ml') ? 0 : 2) . ' ' . $unit;
-            }
+            $ing['qty'] = round($totalStockQty, ($unit === 'g' || $unit === 'ml') ? 0 : 2) . ' ' . $unit;
         }
     }
 
@@ -12530,16 +12517,69 @@ function recipeClearPantryIngredient(array &$ing): void {
     foreach ([
         'product_id', 'location', 'inventory_unit', 'inventory_qty', 'inventory_qty_total',
         'default_quantity', 'package_unit', 'available_qty', 'vacuum_sealed', 'brand', 'expiry_date',
-        'stock_have', 'stock_remain', 'stock_unit', 'package_base', 'use_all_suggested', 'used',
+        'stock_have', 'stock_remain', 'stock_unit', 'package_base', 'use_all_suggested', 'used', 'recipe_qty_unverified',
     ] as $k) {
         unset($ing[$k]);
     }
+}
+
+/** Canonical measured content of one pack, independent of the number of packs. */
+function recipeMeasuredPack(array $product): ?array {
+    $size = (float)($product['default_quantity'] ?? 0);
+    $unit = strtolower(trim((string)($product['package_unit'] ?? '')));
+    if (!is_finite($size) || $size <= 0 || !in_array($unit, ['g','kg','ml','l','lt'], true)) return null;
+    $family = in_array($unit, ['g','kg'], true) ? 'g' : 'ml';
+    $size *= inventoryUnitConversionFactor($unit, $family);
+    return is_finite($size) && $size > 0 ? ['size' => $size, 'unit' => $family] : null;
+}
+
+/** Do not infer a dimension from the size of the numeric value or the stock count. */
+function recipePackNeed(array $ing, array $product): ?array {
+    $label = trim((string)($ing['qty'] ?? ''));
+    if ($label !== '' && !preg_match('/^\d+(?:[.,]\d+)?$/D', $label)) {
+        if (!preg_match('/^(\d+(?:[.,]\d+)?)\s*(g|gr|gramm(?:i|o)?|kg|ml|cl|dl|l|lt|litr[io]|conf(?:ezion[ei])?|pack(?:s)?|packung(?:en)?)$/iu', $label, $m)) return null;
+        $value = (float)str_replace(',', '.', $m[1]);
+        $unit = mb_strtolower($m[2]);
+    } else {
+        $value = $label !== '' ? (float)str_replace(',', '.', $label) : (float)($ing['qty_number'] ?? 0);
+        $unit = mb_strtolower(trim((string)($ing['unit'] ?? '')));
+    }
+    if (!is_finite($value) || $value <= 0) return null;
+    $pack = recipeMeasuredPack($product);
+    if (preg_match('/^(conf(?:ezion[ei])?|packs?|packung(?:en)?)$/u', $unit)) {
+        return ['value' => $pack ? $value * $pack['size'] : $value, 'unit' => $pack['unit'] ?? 'conf'];
+    }
+    if (!in_array($unit, ['g','gr','gramm','grammi','grammo','kg','ml','cl','dl','l','lt','litri','litro'], true)) return null;
+    $family = evershelfUnitFamily($unit);
+    if (!$pack || $family !== $pack['unit']) return null;
+    $value *= evershelfUnitFactor($unit);
+    return is_finite($value) ? ['value' => $value, 'unit' => $family] : null;
+}
+
+function recipeFlagUnverifiedPackNeed(array &$ing): void {
+    $ing['recipe_qty_unverified'] = true;
+    foreach (['stock_have','stock_remain','stock_unit','package_base','use_all_suggested'] as $key) unset($ing[$key]);
+}
+
+function recipeNormalizePackNeed(array &$ing, array $product): bool {
+    $need = recipePackNeed($ing, $product);
+    if (!$need || !is_finite($need['value']) || round($need['value'], 3) <= 0) return false;
+    unset($ing['recipe_qty_unverified']);
+    $ing['qty_number'] = round($need['value'], 3);
+    $ing['qty'] = evershelfTrimNum($ing['qty_number'], 3) . ' ' . $need['unit'];
+    return true;
 }
 
 function recipeApplyPantryQtyFields(array &$ing, array $bestMatch): void {
     $qtyNum = (float)($ing['qty_number'] ?? 0);
     $invUnit = $bestMatch['unit'] ?? 'pz';
     $invQty = (float)$bestMatch['quantity'];
+    if ($invUnit === 'conf') {
+        // Preserve demand, not the amount of stock in the selected row.
+        if (!recipeNormalizePackNeed($ing, $bestMatch)) recipeFlagUnverifiedPackNeed($ing);
+        return;
+    }
+    unset($ing['recipe_qty_unverified']);
     if ($qtyNum <= 0) return;
 
     $recipeQty = $ing['qty'] ?? '';
@@ -12557,7 +12597,6 @@ function recipeApplyPantryQtyFields(array &$ing, array $bestMatch): void {
         elseif (strpos($ru, 'conf') === 0) $recipeUnit = 'conf';
     }
 
-    $confAlreadyInSubUnit = false;
     if ($recipeUnit && $recipeUnit !== $invUnit) {
         if ($recipeUnit === 'g' && $invUnit === 'kg') {
             $qtyNum = $recipeVal / 1000;
@@ -12567,16 +12606,6 @@ function recipeApplyPantryQtyFields(array &$ing, array $bestMatch): void {
             $qtyNum = $recipeVal / 1000;
         } elseif ($recipeUnit === 'ml' && $invUnit === 'ml') {
             $qtyNum = $recipeVal;
-        } elseif ($invUnit === 'conf') {
-            $defQty = (float)($bestMatch['default_quantity'] ?? 0);
-            $pkgUnitLC = strtolower($bestMatch['package_unit'] ?? '');
-            if ($defQty > 0 && ($pkgUnitLC === 'g' || $pkgUnitLC === 'ml') && ($recipeUnit === 'g' || $recipeUnit === 'ml')) {
-                $qtyNum = $recipeVal;
-                $ing['qty'] = round($qtyNum) . ' ' . $pkgUnitLC;
-                $confAlreadyInSubUnit = true;
-            } else {
-                $qtyNum = $defQty > 0 ? max(0.25, round(($recipeVal / $defQty) * 4) / 4) : 1;
-            }
         } elseif ($invUnit === 'pz') {
             $qtyNum = recipeResolvePieceQty(
                 (float)($ing['qty_number'] ?? 0),
@@ -12589,19 +12618,6 @@ function recipeApplyPantryQtyFields(array &$ing, array $bestMatch): void {
         $qtyNum = recipeResolvePieceQty($qtyNum, $recipeVal, $recipeUnit, $invQty);
     }
 
-    if (!$confAlreadyInSubUnit && $invUnit === 'conf' && $qtyNum > 0) {
-        $defQty = (float)($bestMatch['default_quantity'] ?? 0);
-        $pkgUnitLC = strtolower($bestMatch['package_unit'] ?? '');
-        if ($defQty > 0 && ($pkgUnitLC === 'g' || $pkgUnitLC === 'ml')) {
-            if ($recipeVal > 0 && $recipeUnit === $pkgUnitLC) {
-                $qtyNum = $recipeVal;
-                $ing['qty'] = round($qtyNum) . ' ' . $pkgUnitLC;
-            } elseif ($qtyNum <= $invQty) {
-                $qtyNum = round($qtyNum * $defQty);
-                $ing['qty'] = $qtyNum . ' ' . $pkgUnitLC;
-            }
-        }
-    }
     if ($invUnit === 'pz') {
         $qtyNum = recipeResolvePieceQty($qtyNum, $recipeVal, $recipeUnit, $invQty);
         if ($qtyNum > $invQty && $invQty > 0) {
