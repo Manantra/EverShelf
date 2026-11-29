@@ -167,6 +167,11 @@ function evershelfParseRecipeQty(string $qtyStr): array
  */
 function evershelfIngredientNeed(array $ing): array
 {
+    // An unverified recipe pack amount may contain ranges or fractions the
+    // loose legacy parser would misread (e.g. "1/2 l" as "2 l").
+    if (!empty($ing['recipe_qty_unverified'])) {
+        return ['qty' => 0.0, 'family' => evershelfUnitFamily((string)($ing['unit'] ?? '')) ?: 'pz'];
+    }
     $parsed = evershelfParseRecipeQty((string)($ing['qty'] ?? ''));
     if ($parsed['qty'] > 0) {
         return evershelfBaseQty($parsed['qty'], $parsed['unit']);
@@ -385,9 +390,10 @@ function evershelfRecipeShoppingPlan(PDO $db, array $recipe, array $opts = []): 
 
         $lookup     = evershelfShoppingListLookup($db, (string)$ing['name']);
         $stateLabel = ($lookup['in_list'] && $state !== 'covered') ? 'listed' : $state;
-        $wantKey    = $hasSelection
+        $unverified = !empty($ing['recipe_qty_unverified']);
+        $wantKey    = !$unverified && ($hasSelection
             ? isset($selected[$key])
-            : (!$onlyMissing || $state !== 'covered');
+            : (!$onlyMissing || $state !== 'covered'));
 
         // What to buy: the gap — or the whole need when the user chose to ignore stock.
         $missingLabel = evershelfBaseLabel($missingQty, $need['family']);
@@ -431,6 +437,7 @@ function evershelfRecipeShoppingPlan(PDO $db, array $recipe, array $opts = []): 
             'specification' => $spec,
             'staple'        => $isStaple,
             'selected'      => $wantKey,
+            'quantity_unverified' => $unverified,
             'attempted'     => $attempted,
         ];
         $summary['total']++;

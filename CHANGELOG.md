@@ -13,6 +13,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Heavy items** — Receipt OCR, voice commands, geofencing, AGP 9 / SDK 37 (separate projects).
 - **CI INDEX drift job** — `regen-code-index` in `.github/workflows/ci.yml` needs a `workflow`-scoped PAT to push; until then run `bash scripts/gen-code-index.sh` locally (see `todo/CI-INDEX-NOTE.md`).
 
+## [1.16.44] - 2026-11-29 (Recipe pack quantities, draft)
+
+- Keep recipe demand separate from pack count and stock. Normalize explicit
+  g/kg, ml/cl/dl/l and pack counts using a declared matching package size.
+- Never guess mass from volume, or a measured quantity from unknown package
+  metadata. Keep ambiguous recipe labels visible and disable the automatic
+  recipe deduction and shopping amount; manual product use remains available.
+- Preserve recipe demand even when stock is insufficient or a small tail
+  would remain. Scale measured amounts, preserve input when toggling units,
+  and reject invalid or unavailable quantities in the recipe dialog.
+- PHP/JS parity matrix and actual modal payload tested against isolated HTTP
+  SQLite, including receipt replay and shopping-gap calculation.
+- Scope: pack quantities only; existing multi-row consumption/explicit
+  inventory-target selection remain separate work. No historical data rewrite
+  or upstream Mealie features. Tandoor is still a roadmap item.
+  Draft stacked on v1.16.43 (#57).
+
 ## [1.16.43] - 2026-11-29 (Empty-stock ledger reconciliation, draft)
 
 - Do not generate fictitious IN transactions to offset negative historical
