@@ -97,6 +97,9 @@ jobs:
       - name: Verify Bring maintenance acknowledgement and replacement safety
         run: python3 scripts/test-bring-maintenance.py
 
+      - name: Verify empty-stock ledger reconciliation and receipt replay
+        run: python3 scripts/test-finished-ledger.py
+
       - name: Verify secure Home Assistant sensor YAML exports
         run: node scripts/test-ha-sensor-auth-yaml.js
 

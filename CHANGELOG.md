@@ -13,6 +13,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Heavy items** — Receipt OCR, voice commands, geofencing, AGP 9 / SDK 37 (separate projects).
 - **CI INDEX drift job** — `regen-code-index` in `.github/workflows/ci.yml` needs a `workflow`-scoped PAT to push; until then run `bash scripts/gen-code-index.sh` locally (see `todo/CI-INDEX-NOTE.md`).
 
+## [1.16.43] - 2026-11-29 (Empty-stock ledger reconciliation, draft)
+
+- Do not generate fictitious IN transactions to offset negative historical
+  ledger balances on empty or below-threshold shelves (issue #54).
+- Preserve explicit reconciliation of usable remaining stock and positive
+  historical credits. Do not rewrite historical transactions or existing stock.
+- Real HTTP/SQLite regression covers repeated reconciliation, zero and trace
+  rows, undone entries, real use-all and waste, and receipt-backed replay.
+- Keep existing shopping swipe and offline receipt implementation; no bulk
+  upstream merge. Draft stacked on v1.16.42 (#53).
+
 ## [1.16.42] - 2026-11-29 (Bring! maintenance acknowledgement, draft)
 
 ### Preserve shopping entries during Bring! maintenance (Issue #50)

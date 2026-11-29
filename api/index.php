@@ -8220,16 +8220,21 @@ function confirmFinishedCore(PDO $db, int $productId, bool $addToShopping = true
                ->execute([$productId, $txType, $reconciled, $location, '[Finished] Trace amount cleared']);
         }
     } else {
-        // Keep stock: close only the ledger gap so expected ≈ inventory.
+        // Keep stock: only correct an undercount when real usable stock remains.
+        // A negative historical balance on an empty/trace shelf is not a purchase.
         $gap = round($expected - $stock, 3);
         if ($gap > $threshold) {
             $reconciled = $gap;
             $db->prepare("INSERT INTO transactions (product_id, type, quantity, location, notes) VALUES (?, 'out', ?, ?, ?)")
                ->execute([$productId, $reconciled, $location, '[Reconciliation] Stock accepted as-is (ledger aligned)']);
-        } elseif ($gap < -$threshold) {
+        } elseif ($gap < -$threshold && $stock > $threshold) {
             $reconciled = abs($gap);
             $db->prepare("INSERT INTO transactions (product_id, type, quantity, location, notes) VALUES (?, 'in', ?, ?, ?)")
                ->execute([$productId, $reconciled, $location, '[Reconciliation] Stock accepted as-is (ledger aligned)']);
+        } elseif ($gap < -$threshold) {
+            EverLog::info('confirmFinishedCore: negative historical gap retained on empty shelf', [
+                'product_id' => $productId, 'expected' => $expected, 'stock' => $stock, 'gap' => $gap,
+            ]);
         }
         $db->prepare("DELETE FROM inventory WHERE product_id = ? AND quantity <= 0")->execute([$productId]);
     }
